@@ -11,11 +11,17 @@ from typing import Any
 from .addresses import AddressCatalog, AddressCatalogError
 from .consultation import Consultation
 from .llm import CONNECTION_ASSISTANT_SYSTEM_PROMPT, ChatClient, LLMError
+from .tariffs import TariffCatalog, TariffCatalogError
 
 
 class VoiceSession:
-    def __init__(self, catalog: AddressCatalog, llm: Any = None) -> None:
-        self.consultation = Consultation.start(catalog)
+    def __init__(
+        self,
+        catalog: AddressCatalog,
+        llm: Any = None,
+        tariff_catalog: TariffCatalog | None = None,
+    ) -> None:
+        self.consultation = Consultation.start(catalog, tariff_catalog)
         self.llm = llm
         self.history: list[dict[str, str]] = []
 
@@ -47,14 +53,22 @@ class VoiceSession:
         return answer
 
 
-async def _handle(websocket: Any, catalog: AddressCatalog, llm: Any) -> None:
-    session = VoiceSession(catalog, llm)
+async def _handle(
+    websocket: Any,
+    catalog: AddressCatalog,
+    llm: Any,
+    tariff_catalog: TariffCatalog | None = None,
+) -> None:
+    session = VoiceSession(catalog, llm, tariff_catalog)
     await websocket.send(
         json.dumps(
             {
                 "type": "ready",
                 "session_id": uuid.uuid4().hex,
-                "config": {"catalog_url": catalog.source_url},
+                "config": {
+                    "catalog_url": catalog.source_url,
+                    "tariff_url": tariff_catalog.source_url if tariff_catalog else None,
+                },
             },
             ensure_ascii=False,
         )
@@ -88,14 +102,20 @@ async def _handle(websocket: Any, catalog: AddressCatalog, llm: Any) -> None:
             )
 
 
-async def _serve(host: str, port: int, catalog: AddressCatalog, llm: Any) -> None:
+async def _serve(
+    host: str,
+    port: int,
+    catalog: AddressCatalog,
+    llm: Any,
+    tariff_catalog: TariffCatalog | None = None,
+) -> None:
     try:
         from websockets.asyncio.server import serve
     except ImportError:
         from websockets.server import serve
 
     async with serve(
-        lambda websocket: _handle(websocket, catalog, llm), host, port
+        lambda websocket: _handle(websocket, catalog, llm, tariff_catalog), host, port
     ):
         print(f"CIELINK voice server: ws://{host}:{port}/ws/voice")
         await asyncio.Future()
@@ -112,12 +132,18 @@ def main() -> int:
         print(f"Cannot load SkyNet address catalog: {exc}")
         return 1
     try:
+        tariff_catalog = TariffCatalog.load()
+        print(f"SkyNet tariff catalog: loaded {len(tariff_catalog.tariffs)} offers")
+    except TariffCatalogError as exc:
+        tariff_catalog = None
+        print(f"SkyNet tariff catalog unavailable: {exc}")
+    try:
         llm = ChatClient.from_env()
     except ValueError as exc:
         print(f"LLM configuration error: {exc}")
         return 2
     try:
-        asyncio.run(_serve(args.host, args.port, catalog, llm))
+        asyncio.run(_serve(args.host, args.port, catalog, llm, tariff_catalog))
     except KeyboardInterrupt:
         return 0
     return 0

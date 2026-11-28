@@ -262,12 +262,20 @@ def _run_live_conversation(
     if not backend:
         from .addresses import AddressCatalog, AddressCatalogError
         from .consultation import Consultation
+        from .tariffs import TariffCatalog, TariffCatalogError
 
         try:
             consultation = Consultation.start(AddressCatalog.load())
             print("SkyNet address catalog: loaded")
         except AddressCatalogError as exc:
             print(f"SkyNet address catalog unavailable: {exc}", file=sys.stderr)
+        try:
+            tariff_catalog = TariffCatalog.load()
+            if consultation:
+                consultation.tariff_catalog = tariff_catalog
+            print(f"SkyNet tariff catalog: loaded {len(tariff_catalog.tariffs)} offers")
+        except TariffCatalogError as exc:
+            print(f"SkyNet tariff catalog unavailable: {exc}", file=sys.stderr)
 
     def audio_callback(indata, outdata, frames, time_info, status):
         if status:

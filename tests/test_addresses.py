@@ -172,6 +172,16 @@ def test_connection_intake_does_not_route_existing_subscriber_to_sales():
     )
 
 
+def test_tariff_question_starts_new_connection_intake():
+    consultation = Consultation.start(AddressCatalog.from_json(sample_catalog()))
+
+    turn = consultation.process("Сколько стоит интернет?")
+
+    assert turn.kind.value == "ask_object_type"
+    assert "квартиру" in turn.reply
+    assert consultation.connection_requested
+
+
 def test_consultation_keeps_object_type_separate_from_address():
     consultation = Consultation.start(AddressCatalog.from_json(sample_catalog()))
 

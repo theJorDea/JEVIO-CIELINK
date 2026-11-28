@@ -3,6 +3,7 @@ import json
 
 from cielink_asr.addresses import AddressCatalog
 from cielink_asr.llm import LLMError
+from cielink_asr.tariffs import Tariff, TariffCatalog
 from cielink_asr.voice_server import VoiceSession, _handle
 
 
@@ -31,6 +32,20 @@ def test_voice_session_asks_slots_then_reads_catalog_status():
 
     assert "подключённый" in answer
     assert "справочный статус" in answer
+
+
+def test_voice_session_includes_tariffs_after_address_lookup():
+    tariff_catalog = TariffCatalog(
+        tariffs=(Tariff("Хочу СкайНэт 100", 325, "100", False, "Акция.", "https://skynet.ru/tariff"),)
+    )
+    session = VoiceSession(AddressCatalog.from_json(sample_catalog()), tariff_catalog=tariff_catalog)
+
+    answer = session.reply("Хочу тариф для квартиры, Лесная 14")
+
+    assert "Хочу СкайНэт 100" in answer
+    assert "325 ₽ в месяц" in answer
+    assert "не подтверждает доступность" in answer
+    assert "не для всех адресов" in answer
 
 
 def test_websocket_handler_sends_ready_and_reply_events():

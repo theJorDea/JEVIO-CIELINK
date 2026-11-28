@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .addresses import AddressCatalog, AddressMatch, ConnectionIntake, CoverageStatus
+from .tariffs import TariffCatalog
 
 
 STATUS_TEXT = {
@@ -46,10 +47,19 @@ class Consultation:
     support_requested: bool = False
     address_search_attempted: bool = False
     address_changed_this_turn: bool = False
+    tariff_catalog: TariffCatalog | None = None
 
     @classmethod
-    def start(cls, catalog: AddressCatalog) -> Consultation:
-        return cls(catalog=catalog, intake=ConnectionIntake())
+    def start(
+        cls,
+        catalog: AddressCatalog,
+        tariff_catalog: TariffCatalog | None = None,
+    ) -> Consultation:
+        return cls(
+            catalog=catalog,
+            intake=ConnectionIntake(),
+            tariff_catalog=tariff_catalog,
+        )
 
     def handle_text(self, text: str) -> str | None:
         """Capture an explicit object type and return the next required question."""
@@ -131,7 +141,27 @@ class Consultation:
             )
         else:
             parts.append("Точный адрес в каталоге ещё не найден.")
+        if self.tariff_catalog:
+            parts.append("Тарифы со страницы SkyNet (доступность не подтверждена):")
+            parts.append(self.tariff_catalog.summarize())
         return " ".join(parts)
+
+    def tariff_text(self) -> str:
+        if not self.tariff_catalog:
+            return ""
+        selected = sorted(
+            self.tariff_catalog.tariffs,
+            key=lambda tariff: (tariff.price_rub, tariff.name),
+        )[:2]
+        offers = "; ".join(
+            f"{tariff.name}, {tariff.speed_text()}, {tariff.price_text()}"
+            for tariff in selected
+        )
+        return (
+            " На странице тарифов SkyNet указаны, например: "
+            f"{offers}. Акционные цены доступны не для всех адресов. "
+            "Это не подтверждает доступность тарифа по вашему адресу."
+        )
 
     def next_question(self) -> str | None:
         if not self.connection_requested:
@@ -180,7 +210,8 @@ class Consultation:
                 prefix
                 + f"В каталоге SkyNet для адреса {address.street.name}, дом {address.house.label} "
                 + f"указано: {STATUS_TEXT[address.house.status]}. Это справочный статус, "
-                + "а не подтверждение подключения.",
+                + "а не подтверждение подключения."
+                + self.tariff_text(),
                 matches,
                 True,
             )

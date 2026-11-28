@@ -400,6 +400,11 @@ class ConnectionIntake:
             "хочу интернет",
             "покрытие по адресу",
             "проверить покрытие",
+            "тариф",
+            "цена интернета",
+            "стоимость интернета",
+            "сколько стоит интернет",
+            "стоимость подключения",
         )
         return any(phrase in normalized for phrase in new_connection_intent)
 
