@@ -60,7 +60,8 @@ def coverage_reply(facts):
 
 
 
-async def local_reply(text: str, phrase: str, facts: dict) -> tuple[str, str]:
+async def local_reply(text: str, phrase: str, facts: dict, *,
+                      pending_address: str | None, draft: AddressDraft, funnel: TrialFunnel) -> tuple[str, str]:
     body, social = split_social(text)
     if social:
         replies = {'local:thanks': 'Пожалуйста!', 'local:filler': 'Да, слушаю вас.',
@@ -72,13 +73,27 @@ async def local_reply(text: str, phrase: str, facts: dict) -> tuple[str, str]:
         return answer
     if re.search(r'\b(?:спасибо|благодарю)\b', phrase):
         return 'Пожалуйста!', 'local:thanks'
+    if pending_address:
+        if draft.street and not draft.house and re.search(r'\bуже (?:говорил[аи]?|сказал[аи]?|назвал[аи]?)\b', phrase):
+            return f'{draft.street[0].upper() + draft.street[1:]} записана. Номер дома я не разобрал. Повторите только номер, пожалуйста.', 'address:clarify'
+        if phrase in {'вместе', 'все вместе', 'все сразу', 'и то и другое'}:
+            return 'Тариф и роутер можно подобрать вместе. ' + pending_address, 'address:clarify'
+        return pending_address, 'address:clarify'
     if re.search(r'\b(?:тариф\w*|цен\w*|стоимост\w*|сколько|плат\w*)\b', phrase):
         if offer := facts.get('offer'):
             return f"Подтверждённый тариф по этому адресу — {bill(offer)}.", 'catalog:tariff'
         if not facts:
             return 'Тариф и цену подскажу по адресу. Назовите улицу и номер дома.', 'funnel:address'
         return 'Подтверждённых цен по этому адресу пока нет.', 'catalog:tariff'
-    return 'Уточните, пожалуйста. Вас интересует подключение, тариф или оборудование?', 'local:clarify'
+    if funnel.stage == 'address':
+        return 'Назовите улицу и номер дома, пожалуйста.', 'address:clarify'
+    if facts.get('offer'):
+        prompts = {'equipment': 'У вас есть роутер или помочь подобрать?',
+                   'router_pick': 'Какой из роутеров вам подходит?',
+                   'terms': 'Какой момент в условиях подключения уточнить?'}
+        if prompt := prompts.get(funnel.stage):
+            return 'Не совсем понял. ' + prompt, 'local:clarify'
+    return 'Не совсем понял. Повторите, пожалуйста.', 'local:clarify'
 
 
 @app.websocket('/ws/voice')
@@ -92,6 +107,7 @@ async def voice(ws: WebSocket):
     draft = AddressDraft()
     funnel = TrialFunnel()
     asked_stage = None
+    pending_address = None
     remote_dialogue = os.getenv('CIELINK_TRIAL_REMOTE_DIALOGUE') == '1'
     try:
         await ws.send_json({'type':'ready','session_id':sid,'config':{'llm':MODEL if remote_dialogue else 'rules'},'greeting':greeting,
@@ -126,21 +142,25 @@ async def voice(ws: WebSocket):
                     facts = {}  # Invalidate old coverage before any lookup or clarification.
                     funnel.reset_for_address(None)
                     if kind == 'ask':
+                        pending_address = value
                         answer, route = value, 'address:clarify'
                     else:
                         facts = await check_address(value)
                         funnel.reset_for_address(facts.get('offer'))
                         answer, route = coverage_reply(facts), 'address:lookup'
+                        pending_address = answer if facts['status'] in {'not_found', 'needs_clarification'} else None
                         if funnel.stage == 'equipment':
                             answer += ' ' + funnel.question(facts['offer'])
                 elif result := await funnel.reply(text, phrase, facts, contact):
                     answer, route = result
-                elif remote_dialogue:
+                    if pending_address and route == 'funnel:address' and phrase not in {'не', 'нет'}:
+                        answer, route = pending_address, 'address:clarify'
+                elif remote_dialogue and not pending_address:
                     context = [{'role': 'system', 'content': 'Актуальная проверка дома: ' + json.dumps(facts, ensure_ascii=False)}]
                     answer = await generate(context + history)
                     route = 'gemini:dialogue'
                 else:
-                    answer, route = await local_reply(text, phrase, facts)
+                    answer, route = await local_reply(text, phrase, facts, pending_address=pending_address, draft=draft, funnel=funnel)
             except (ValueError, OSError, KeyError, TypeError, IndexError, TimeoutError):
                 answer = 'Не удалось получить ответ. Повторите, пожалуйста.'; route = 'dialogue:error'
             funnel.delivered = False

@@ -32,7 +32,7 @@ def test_reset_discards_all_parts_and_ambiguous_turn_does_not_seed_next_address(
 def test_explicit_street_with_invalid_house_replaces_previous_address():
     draft = AddressDraft()
     draft.update('Улица Колотушкина, дом 4, корпус 7.')
-    assert draft.update('До Пушкина, улица Пушкина, дом Калатушкина.') == ('ask', 'Какой номер дома?')
+    assert draft.update('До Пушкина, улица Пушкина, дом Калатушкина.') == ('ask', 'Записал: улица Пушкина. Какой номер дома?')
     assert draft.update('три') == ('lookup', 'улица Пушкина, дом 3')
 
 

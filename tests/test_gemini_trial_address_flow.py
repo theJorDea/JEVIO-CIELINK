@@ -100,3 +100,24 @@ def test_promo_uses_verified_periods_for_current_house(tmp_path, monkeypatch):
         say('Нет, корпус 14.')
         assert '950' not in say('А акция?')
     generated.assert_not_awaited()
+
+def test_bad_house_recovers_only_missing_address_part(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with TestClient(trial.app).websocket_connect('/ws/voice') as ws:
+        ws.receive_json()
+
+        def say(text, expected_route):
+            ws.send_json({'type': 'final', 'offset_ms': 1, 'text': text})
+            reply = ws.receive_json()
+            assert reply['route'] == expected_route
+            return reply['text']
+
+        assert 'адрес' in say('Здорово, я интернет мне надо подключить.', 'funnel:address')
+        prompt = say('Улица Пушкина, дом Тушкина, там квартира 1.', 'address:clarify')
+        assert 'улица Пушкина' in prompt and 'Какой номер дома?' in prompt
+        assert 'Тариф и роутер' in say('Вместе.', 'address:clarify')
+        assert 'номер дома' in say('Подключение.', 'address:clarify')
+        assert 'Номер дома я не разобрал' in say('Я уже сказал.', 'address:clarify')
+        assert 'дом 3' in say('Три.', 'address:lookup')
+        say('У меня свой роутер.', 'funnel:terms')
+        assert 'Какой момент' in say('Не понял.', 'local:clarify')
