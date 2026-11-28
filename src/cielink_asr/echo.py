@@ -338,7 +338,24 @@ def _run_live_conversation(
             while True:
                 captured_at, frame = input_frames.get()
                 if dropped_input.is_set():
-                    raise RuntimeError('Microphone frames lost during processing; incomplete audio must not be sent. Restart the live test.')
+                    dropped_input.clear()
+                    while True:
+                        try:
+                            input_frames.get_nowait()
+                        except queue.Empty:
+                            break
+                    session = None
+                    pending_audio = np.empty(0, dtype="float32")
+                    active = False
+                    silence_frames = 0
+                    previous_pause_ms = 0
+                    onset_frames.clear()
+                    partial_text = ""
+                    print(
+                        "\n[Микрофон] Очередь аудио переполнилась. "
+                        "Неполная реплика отброшена, продолжаю слушать."
+                    )
+                    continue
                 while True:
                     try:
                         event, latency_ms = playback.events.get_nowait()
