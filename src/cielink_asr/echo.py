@@ -478,10 +478,13 @@ def main() -> int:
     parser.add_argument("--context-ms", type=int, choices=(160, 320, 640), default=320)
     parser.add_argument("--device", help="Torch device, such as cpu or cuda")
     parser.add_argument(
-        "--tts-engine", choices=("omnivoice", "kokoro", "silero"), default="omnivoice",
+        "--tts-engine", choices=("omnivoice", "qwen", "kokoro", "silero"), default="omnivoice",
         help="local speech synthesis engine",
     )
-    parser.add_argument("--speaker", help="Kokoro-RU: sveta, masha, dima. Silero: baya, etc.")
+    parser.add_argument(
+        "--speaker",
+        help="Kokoro-RU: sveta, masha, dima. Silero: baya. Qwen3-TTS: Uncle_Fu, Ryan, Aiden, etc.",
+    )
     parser.add_argument(
         "--tts-speed", type=float, default=1.0,
         help="OmniVoice speaking speed, for example 0.9 or 1.1",
@@ -529,7 +532,7 @@ def main() -> int:
         import torch
 
         from .streaming import GigaAMEngine
-        from .tts import KokoroTTS, OmniVoiceTTS, SileroTTS
+        from .tts import KokoroTTS, OmniVoiceTTS, Qwen3TTSTTS, SileroTTS
         from .llm import (
             CONNECTION_ASSISTANT_SYSTEM_PROMPT,
             ChatClient,
@@ -551,6 +554,13 @@ def main() -> int:
     if args.tts_engine == "omnivoice":
         synthesizer = OmniVoiceTTS(
             device=args.device or "cuda",
+            speed=args.tts_speed,
+            style_instruction=args.tts_style,
+        )
+    elif args.tts_engine == "qwen":
+        synthesizer = Qwen3TTSTTS(
+            device=args.device or "cuda",
+            speaker=args.speaker or "Uncle_Fu",
             speed=args.tts_speed,
             style_instruction=args.tts_style,
         )

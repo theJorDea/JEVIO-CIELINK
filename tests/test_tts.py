@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cielink_asr.tts import KokoroTTS, OmniVoiceTTS, SileroTTS
+from cielink_asr.tts import KokoroTTS, OmniVoiceTTS, Qwen3TTSTTS, SileroTTS
 
 
 def test_silero_loads_russian_v5_and_synthesizes_at_telephone_rate():
@@ -130,6 +130,34 @@ def test_omnivoice_rejects_empty_text():
     tts = OmniVoiceTTS.__new__(OmniVoiceTTS)
     with pytest.raises(ValueError, match="must not be empty"):
         tts.synthesize("  ")
+
+
+def test_qwen3_tts_passes_russian_voice_and_style_controls():
+    import numpy as np
+
+    calls = []
+    tts = Qwen3TTSTTS.__new__(Qwen3TTSTTS)
+    tts.language = "Russian"
+    tts.speaker = "Uncle_Fu"
+    tts.speed = 0.9
+    tts.style_instruction = "спокойно и уверенно"
+    tts._model = SimpleNamespace(
+        generate_custom_voice=lambda **kwargs: calls.append(kwargs)
+        or ([np.zeros(12, dtype=np.float32)], 24_000)
+    )
+
+    audio = tts.synthesize("Здравствуйте")
+
+    assert audio.shape == (12,)
+    assert tts.sample_rate == 24_000
+    assert calls == [
+        {
+            "text": "Здравствуйте",
+            "language": "Russian",
+            "speaker": "Uncle_Fu",
+            "instruct": "спокойно и уверенно Говори медленнее, скорость примерно 0.9 от обычной.",
+        }
+    ]
 
 
 def test_omnivoice_passes_speed_and_style_instruction():

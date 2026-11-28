@@ -252,3 +252,62 @@ class OmniVoiceTTS:
         if self.style_instruction:
             kwargs["instruct"] = self.style_instruction
         return self._generate(text, **kwargs)
+
+
+class Qwen3TTSTTS:
+    """Qwen3-TTS 0.6B CustomVoice adapter for multilingual local tests."""
+
+    repo_id = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+
+    def __init__(
+        self,
+        *,
+        device: str = "cuda",
+        speaker: str = "Uncle_Fu",
+        language: str = "Russian",
+        speed: float = 1.0,
+        style_instruction: str | None = None,
+    ) -> None:
+        try:
+            import torch
+            from qwen_tts import Qwen3TTSModel
+        except ImportError as exc:
+            raise RuntimeError(
+                "Qwen3-TTS dependencies are missing. Install with "
+                "`pip install -e '.[asr,voice-test,qwen-tts]'`."
+            ) from exc
+
+        if speed <= 0:
+            raise ValueError("Qwen3-TTS speed must be positive")
+        if device.startswith("cuda") and not torch.cuda.is_available():
+            raise RuntimeError("Qwen3-TTS requires a CUDA GPU for this local adapter")
+        self._torch = torch
+        self.language = language
+        self.speaker = speaker
+        self.speed = speed
+        self.style_instruction = style_instruction
+        model_kwargs: dict[str, Any] = {
+            "device_map": device,
+            "dtype": torch.bfloat16 if device.startswith("cuda") else torch.float32,
+        }
+        self._model = Qwen3TTSModel.from_pretrained(self.repo_id, **model_kwargs)
+        self.sample_rate = 24_000
+
+    def synthesize(self, text: str) -> Any:
+        if not text.strip():
+            raise ValueError("Text to synthesize must not be empty")
+        instructions = []
+        if self.style_instruction:
+            instructions.append(self.style_instruction.strip())
+        if self.speed != 1.0:
+            pace = "медленнее" if self.speed < 1.0 else "быстрее"
+            instructions.append(f"Говори {pace}, скорость примерно {self.speed:g} от обычной.")
+        instruct = " ".join(instructions) or None
+        wavs, sample_rate = self._model.generate_custom_voice(
+            text=text,
+            language=self.language,
+            speaker=self.speaker,
+            instruct=instruct,
+        )
+        self.sample_rate = int(sample_rate)
+        return wavs[0]
