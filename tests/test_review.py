@@ -46,7 +46,8 @@ def test_persistence_and_post_call_review(store, client):
     store.append_event(sid, 'playback_interrupted', 21)
     assert store.analyze_next() is None
     store.finish_session(sid, 'handoff', receipt={'id': 4}, offer={'advance': 100}, coverage_status='available')
-    assert client.get('/api/sessions').json() == [dict(id=sid, status='finished', outcome='handoff', analysis_status='pending')]
+    [summary] = client.get('/api/sessions').json()
+    assert dict(id=sid, status='finished', outcome='handoff', analysis_status='pending').items() <= summary.items()
     with pytest.raises(ValueError):
         store.append_event(sid, 'final', 99, 'too late')
     assert main(['--db', str(store.db)]) == 0
@@ -140,7 +141,8 @@ def test_recordings_scoped_local_opt_in(store, scratch, client, monkeypatch):
     with pytest.raises(ValueError):
         store.add_track(sid, 'customer', '../outside.wav')
     url = f'/api/sessions/{sid}'
-    assert client.get(url).json()['tracks'] == [dict(role='customer', url=None, start_ms=420)]
+    assert client.get(url).json()['tracks'] == [dict(role='customer', url=None, start_ms=420,
+                                                      duration_ms=None, visible=False)]
     assert client.get(url + '/tracks/1').status_code == 403
     monkeypatch.setenv('CIELINK_ALLOW_RAW_RECORDINGS', '1')
     track_url = client.get(url).json()['tracks'][0]['url']

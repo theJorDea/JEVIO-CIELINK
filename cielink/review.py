@@ -1,6 +1,6 @@
 """Local training review store and API. Run `python -m cielink.review` after calls."""
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from decimal import Decimal, InvalidOperation
 from ipaddress import ip_address
 import math
@@ -10,10 +10,15 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from stat import S_ISREG
+import struct
+import wave
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse
+
+from . import call_analysis
 
 
 _SCHEMA = '''
@@ -29,7 +34,43 @@ CREATE TABLE IF NOT EXISTS tracks (
  id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), role TEXT NOT NULL,
  path TEXT NOT NULL, start_ms INTEGER NOT NULL CHECK(start_ms >= 0));
 '''
-_SUMMARY = 'id,status,outcome,analysis_status'
+_SUMMARY = 'id,status,outcome,analysis_status,number,started_at,phone,connection_type'
+_PEAK_BINS = 48
+
+
+def _wave_metadata(path, *, peaks):
+    """Bounded PCM preview: inspect up to 1 KiB of complete frames per time bin."""
+    try:
+        with wave.open(str(path), 'rb') as wav:
+            frames, rate = wav.getnframes(), wav.getframerate()
+            width, channels = wav.getsampwidth(), wav.getnchannels()
+            frame_size = width * channels
+            if not frames or not rate or width not in (1, 2, 3, 4) or frame_size > 1024:
+                return None, []
+            wav.setpos(frames - 1)
+            if len(wav.readframes(1)) != frame_size:
+                return None, []
+            duration = (1000 * frames + rate - 1) // rate
+            envelope = []
+            if peaks:
+                bins = min(_PEAK_BINS, frames)
+                scale = 1 << (8 * width - 1)
+                for i in range(bins):
+                    lo, hi = i * frames // bins, (i + 1) * frames // bins
+                    count = min(hi - lo, 1024 // frame_size)
+                    wav.setpos(lo + (hi - lo - count) // 2)
+                    data = wav.readframes(count)
+                    if len(data) != count * frame_size:
+                        return None, []
+                    if width == 1:
+                        peak = max(abs(v - 128) for v in data)
+                    else:
+                        peak = max(abs(int.from_bytes(data[j:j+width], 'little', signed=True))
+                                   for j in range(0, len(data), width))
+                    envelope.append(peak / scale)
+            return duration, envelope
+    except (wave.Error, EOFError, OSError, struct.error, ValueError):
+        return None, []
 
 
 def _recording_root():
@@ -52,11 +93,27 @@ class ReviewStore:
         self.db = Path(db or os.getenv('CIELINK_REVIEW_DB', 'local-data/review.sqlite3'))
         self.db.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
-            conn.executescript(_SCHEMA)
-            if 'address' not in {r['name'] for r in conn.execute('PRAGMA table_info(sessions)')}:
+            conn.executescript(_SCHEMA + call_analysis.SCHEMA)
+            columns = {'sessions': {'address': 'TEXT', 'number': 'INTEGER', 'started_at': 'TEXT',
+                                    'phone': 'TEXT', 'connection_type': 'TEXT'},
+                       'tracks': {'duration_ms': 'INTEGER', 'preview_key': 'TEXT', 'preview': 'TEXT'}}
+            def existing(table):
+                return {r['name'] for r in conn.execute(f'PRAGMA table_info({table})')}
+            if any(fields.keys() - existing(table) for table, fields in columns.items()):
                 conn.execute('BEGIN IMMEDIATE')
-                if 'address' not in {r['name'] for r in conn.execute('PRAGMA table_info(sessions)')}:
-                    conn.execute('ALTER TABLE sessions ADD COLUMN address TEXT')
+                for table, fields in columns.items():
+                    present = existing(table)
+                    for name, sql_type in fields.items():
+                        if name not in present:
+                            conn.execute(f'ALTER TABLE {table} ADD COLUMN {name} {sql_type}')
+                conn.execute('UPDATE sessions SET number=rowid WHERE number IS NULL')
+                conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS sessions_number ON sessions(number)')
+                conn.execute('CREATE INDEX IF NOT EXISTS tracks_session ON tracks(session_id)')
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE name='recording_imports'").fetchone():
+                    conn.execute('''UPDATE tracks SET duration_ms=(SELECT duration_ms FROM recording_imports
+                                    WHERE track_id=tracks.id) WHERE duration_ms IS NULL''')
+
+        call_analysis.recover(self)
 
     @contextmanager
     def _connect(self):
@@ -65,12 +122,15 @@ class ReviewStore:
             conn.execute('PRAGMA foreign_keys=ON')
             yield conn
 
-    def start_session(self, session_id=None):
+    def start_session(self, session_id=None, *, phone=None, connection_type=None):
         sid = uuid4().hex if session_id is None else session_id
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', sid):
             raise ValueError('Invalid session id')
         with self._connect() as c:
-            c.execute('INSERT INTO sessions(id) VALUES (?)', (sid,))
+            c.execute('''INSERT INTO sessions(id, number, started_at, phone, connection_type)
+                         SELECT ?, COALESCE(MAX(number),0)+1, strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?, ?
+                         FROM sessions''', (sid, phone, connection_type))
+            call_analysis.enroll(c, sid)
         return sid
 
     @contextmanager
@@ -88,19 +148,82 @@ class ReviewStore:
 
     def add_track(self, session_id, role, path, start_ms=0):
         root = _recording_root()
-        relative = _wav(root, path).relative_to(root)
+        full = _wav(root, path)
+        duration, _ = _wave_metadata(full, peaks=False) if full.is_file() else (None, [])
         with self._active(session_id) as c:
-            c.execute('INSERT INTO tracks(session_id,role,path,start_ms) VALUES (?,?,?,?)',
-                      (session_id, role, str(relative), start_ms))
+            c.execute('INSERT INTO tracks(session_id,role,path,start_ms,duration_ms) VALUES (?,?,?,?,?)',
+                      (session_id, role, str(full.relative_to(root)), start_ms, duration))
 
     def finish_session(self, session_id, outcome, *, receipt=None, offer=None, coverage_status=None, address=None):
         with self._active(session_id) as c:
             c.execute("UPDATE sessions SET status='finished',outcome=?,receipt=?,offer=?,coverage_status=?,address=? WHERE id=?",
                       (outcome, json.dumps(receipt), json.dumps(offer), coverage_status, address, session_id))
+            queued = call_analysis.enqueue(c, session_id)
+        if queued:
+            call_analysis.recover(self)
+
+    def _journal(self, c, rows, *, detail=False):
+        """Enrich a single snapshot. No per-session queries and no PCM reads on cache hits."""
+        sessions = {row['id']: row for row in rows}
+        if not rows:
+            return
+        for row in rows:
+            row.update(has_audio=False, peaks=[])
+        tracks = c.execute('SELECT * FROM tracks ' + ('WHERE session_id=? ' if detail else '') +
+                           'ORDER BY session_id,start_ms,id', (rows[0]['id'],) if detail else ())
+        root = _recording_root() if _raw_enabled() else None
+        envelopes, updates = {}, []
+        for t in tracks:
+            sid, start = t['session_id'], t['start_ms']
+            row = sessions[sid]
+            duration, envelope, visible = t['duration_ms'], [], False
+            if root is not None:
+                try:
+                    path = _wav(root, t['path'])
+                    stat = path.stat()
+                    if S_ISREG(stat.st_mode):
+                        visible = True
+                        key = json.dumps([str(path), stat.st_mtime_ns, stat.st_size])
+                        if key == t['preview_key']:
+                            envelope = json.loads(t['preview'])
+                        else:
+                            duration, envelope = _wave_metadata(path, peaks=True)
+                            updates.append((duration, key, json.dumps(envelope), t['id']))
+                except (ValueError, OSError, RuntimeError):
+                    pass  # A moved file or an escaping symlink is not accessible.
+            if duration is not None:
+                row['duration_ms'] = max(row['duration_ms'] or 0, start + duration)
+            if envelope:
+                row['has_audio'] = True
+                envelopes.setdefault(sid, []).append((start, duration, envelope))
+            if detail:
+                row['tracks'].append(dict(role=t['role'], start_ms=start, duration_ms=duration,
+                                          visible=visible, url=f"/api/sessions/{sid}/tracks/{t['id']}" if visible else None))
+        for sid, pieces in envelopes.items():
+            row = sessions[sid]
+            length = row['duration_ms']
+            peaks = [0.] * _PEAK_BINS
+            for start, duration, envelope in pieces:
+                n = len(envelope)
+                for i, peak in enumerate(envelope):
+                    lo = (start*n + i*duration) * _PEAK_BINS // (length*n)
+                    hi = ((start*n + (i+1)*duration) * _PEAK_BINS - 1) // (length*n)
+                    for j in range(lo, hi + 1):
+                        peaks[j] = max(peaks[j], peak)
+            row['peaks'] = peaks
+        if updates:
+            # Drop the read snapshot before acquiring a write lock; concurrent polls can refresh safely.
+            c.commit()
+            c.executemany('UPDATE tracks SET duration_ms=?,preview_key=?,preview=? WHERE id=?', updates)
 
     def list_sessions(self):
         with self._connect() as c:
-            return [dict(row) for row in c.execute(f'SELECT {_SUMMARY} FROM sessions ORDER BY rowid DESC')]
+            c.execute('BEGIN')
+            rows = [dict(r) for r in c.execute(f'''SELECT {_SUMMARY},
+                    (SELECT MAX(offset_ms) FROM events WHERE session_id=sessions.id) AS duration_ms
+                    FROM sessions ORDER BY number DESC''')]
+            self._journal(c, rows)
+            return rows
 
     def detail(self, session_id):
         with self._connect() as c:
@@ -109,12 +232,13 @@ class ReviewStore:
             if row is None:
                 return None
             result = dict(row)
+            result['analysis'] = call_analysis.detail(c, session_id, row['status'])
             for key in ('receipt', 'offer', 'findings'):
                 result[key] = json.loads(result[key]) if result[key] is not None else None
             result['events'] = [dict(e) for e in self._events(c, session_id)]
-            result['tracks'] = [{'role': t['role'], 'start_ms': t['start_ms'],
-                                 'url': f"/api/sessions/{session_id}/tracks/{t['id']}" if _raw_enabled() else None}
-                                for t in c.execute('SELECT id,role,start_ms FROM tracks WHERE session_id=? ORDER BY start_ms,id', (session_id,))]
+            result['duration_ms'] = result['events'][-1]['offset_ms'] if result['events'] else None
+            result['tracks'] = []
+            self._journal(c, [result], detail=True)
             return result
 
     @staticmethod
@@ -320,7 +444,14 @@ def _local(request: Request, response: Response):
     response.headers['Cache-Control'] = 'no-store'
 
 
-router = APIRouter(prefix='/api/sessions', dependencies=[Depends(_local)])
+@asynccontextmanager
+async def _recover_analysis(_app):
+    if os.getenv('CIELINK_CALL_ANALYSIS') == '1':
+        ReviewStore()  # Resume only explicitly enrolled outbox entries on server startup.
+    yield
+
+
+router = APIRouter(prefix='/api/sessions', dependencies=[Depends(_local)], lifespan=_recover_analysis)
 
 
 @router.get('')

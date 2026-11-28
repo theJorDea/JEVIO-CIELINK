@@ -43,6 +43,7 @@ def test_import_preserves_session_and_audits_each_track(setup, finished):
     result = import_recordings(store, 'test', synthetic=True, **args)
     detail = store.detail('test')
     assert [(t['role'], t['start_ms']) for t in detail.pop('tracks')] == [('caller', 52), ('agent', 370)]
+    assert before.pop('duration_ms') == 62 and detail.pop('duration_ms') == 380
     assert before.pop('tracks') == [] and before == detail
     with store._connect() as c:
         audits = c.execute('SELECT * FROM recording_imports ORDER BY track_id').fetchall()

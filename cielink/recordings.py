@@ -69,8 +69,9 @@ def import_recordings(store, session_id, *, caller, caller_start_ms, agent, agen
             imported_utc TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, test_voice_consent INTEGER NOT NULL,
             source TEXT NOT NULL, duration_ms INTEGER NOT NULL, sha256 TEXT NOT NULL)''')
         for path, track in pair:
-            tid = c.execute('INSERT INTO tracks(session_id, role, path, start_ms) VALUES (?,?,?,?)',
-                            (session_id, track['role'], str(path.relative_to(root)), track['start_ms'])).lastrowid
+            tid = c.execute('INSERT INTO tracks(session_id,role,path,start_ms,duration_ms) VALUES (?,?,?,?,?)',
+                            (session_id, track['role'], str(path.relative_to(root)), track['start_ms'],
+                             track['duration_ms'])).lastrowid
             c.execute('''INSERT INTO recording_imports
                 (track_id, session_status, test_voice_consent, source, duration_ms, sha256)
                 VALUES (?,?,1,?,?,?)''', (tid, session['status'], 'approved-synthetic' if synthetic else

@@ -4,6 +4,7 @@ from copy import copy
 import json
 from .consent import ConfirmedDialogue
 from .crm import OperationStore
+from . import review_recording
 from .review import ReviewStore
 from dataclasses import asdict
 from anyio import CancelScope
@@ -23,6 +24,7 @@ from .domain import Contract, SessionContext, SessionState, PartialInput, FinalI
 
 STATIC = Path(__file__).with_name('static')
 router = APIRouter()
+router.include_router(review_recording.router)
 
 
 class VoiceConfig(Contract):
@@ -119,8 +121,6 @@ async def voice_socket(ws: WebSocket):
     state = SessionState(context=SessionContext(session_id=sid, channel='web'))
     review = await asyncio.to_thread(ReviewStore)
     await asyncio.to_thread(review.start_session, sid)
-    await ws.send_json({'type': 'ready', 'session_id': sid, 'config': config.model_dump(),
-                        'greeting': 'Здравствуйте! Я помогу проверить адрес и подобрать домашний интернет. Чем могу помочь?'})
     dsn = os.getenv('CIELINK_CRM_URL')
     if not dsn:
         Path('local-data').mkdir(exist_ok=True)
@@ -169,6 +169,9 @@ async def voice_socket(ws: WebSocket):
             await record('reply_generated', reply_offset, text)
 
     try:
+        await ws.send_json({'type': 'ready', 'session_id': sid, 'config': config.model_dump(),
+                            'greeting': 'Здравствуйте! Я помогу проверить адрес и подобрать домашний интернет. Чем могу помочь?',
+                            **review_recording.ready_fields(ws, sid, review)})
         while True:
             if pending is not None:
                 await asyncio.wait((incoming, pending), return_when=asyncio.FIRST_COMPLETED)
@@ -245,6 +248,7 @@ async def voice_socket(ws: WebSocket):
     except WebSocketDisconnect:
         return
     finally:
+        review_recording.revoke(ws, sid)
         # The ASGI host may cancel the socket scope immediately on disconnect.
         # Persist the terminal state before draining cancellable speculative reads.
         with CancelScope(shield=True):
