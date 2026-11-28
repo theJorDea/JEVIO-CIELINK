@@ -182,7 +182,14 @@ class OmniVoiceTTS:
 
     repo_id = "k2-fsa/OmniVoice"
 
-    def __init__(self, *, device: str = "cuda", language: str = "Russian") -> None:
+    def __init__(
+        self,
+        *,
+        device: str = "cuda",
+        language: str = "Russian",
+        speed: float = 1.0,
+        style_instruction: str | None = None,
+    ) -> None:
         try:
             import torch
             from omnivoice import OmniVoice
@@ -203,6 +210,10 @@ class OmniVoiceTTS:
         self._model.eval()
         self.language = language
         self.device = device
+        if speed <= 0:
+            raise ValueError("OmniVoice speed must be positive")
+        self.speed = speed
+        self.style_instruction = style_instruction
         self.speaker = "fixed synthetic voice"
         self.sample_rate = int(self._model.sampling_rate)
         self._voice_prompt = self._create_voice_prompt()
@@ -218,7 +229,7 @@ class OmniVoiceTTS:
                 language=self.language,
                 num_step=32,
                 guidance_scale=2.0,
-                speed=1.0,
+                speed=self.speed,
                 **kwargs,
             )[0]
 
@@ -237,4 +248,7 @@ class OmniVoiceTTS:
     def synthesize(self, text: str) -> Any:
         if not text.strip():
             raise ValueError("Text to synthesize must not be empty")
-        return self._generate(text, voice_clone_prompt=self._voice_prompt)
+        kwargs: dict[str, Any] = {"voice_clone_prompt": self._voice_prompt}
+        if self.style_instruction:
+            kwargs["instruct"] = self.style_instruction
+        return self._generate(text, **kwargs)

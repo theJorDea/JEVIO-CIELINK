@@ -76,6 +76,8 @@ def test_omnivoice_generates_russian_with_repeatable_seed():
     )
     tts.device = "cpu"
     tts.language = "Russian"
+    tts.speed = 1.0
+    tts.style_instruction = None
     tts._voice_prompt = "fixed-prompt"
 
     assert tts.synthesize("Здравствуйте") is expected_audio
@@ -107,6 +109,8 @@ def test_omnivoice_creates_prompt_from_a_repeatable_synthetic_reference():
     )
     tts.device = "cpu"
     tts.language = "Russian"
+    tts.speed = 1.0
+    tts.style_instruction = None
     tts.sample_rate = 24_000
 
     prompt = tts._create_voice_prompt()
@@ -126,3 +130,25 @@ def test_omnivoice_rejects_empty_text():
     tts = OmniVoiceTTS.__new__(OmniVoiceTTS)
     with pytest.raises(ValueError, match="must not be empty"):
         tts.synthesize("  ")
+
+
+def test_omnivoice_passes_speed_and_style_instruction():
+    import numpy as np
+    import torch
+
+    calls = []
+    tts = OmniVoiceTTS.__new__(OmniVoiceTTS)
+    tts._torch = torch
+    tts._model = SimpleNamespace(
+        generate=lambda **kwargs: calls.append(kwargs) or [np.zeros(12, dtype=np.float32)]
+    )
+    tts.device = "cpu"
+    tts.language = "Russian"
+    tts.speed = 0.9
+    tts.style_instruction = "calm, warm, slightly expressive"
+    tts._voice_prompt = "fixed-prompt"
+
+    tts.synthesize("Здравствуйте")
+
+    assert calls[0]["speed"] == 0.9
+    assert calls[0]["instruct"] == "calm, warm, slightly expressive"

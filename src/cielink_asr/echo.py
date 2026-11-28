@@ -466,6 +466,14 @@ def main() -> int:
     )
     parser.add_argument("--speaker", help="Kokoro-RU: sveta, masha, dima. Silero: baya, etc.")
     parser.add_argument(
+        "--tts-speed", type=float, default=1.0,
+        help="OmniVoice speaking speed, for example 0.9 or 1.1",
+    )
+    parser.add_argument(
+        "--tts-style",
+        help="OmniVoice style instruction, for example 'calm, warm, slightly expressive',",
+    )
+    parser.add_argument(
         "--live", action="store_true", help="listen continuously and detect pauses"
     )
     parser.add_argument(
@@ -492,6 +500,8 @@ def main() -> int:
         parser.error("--silence-ms must be positive")
     if args.threshold <= 0:
         parser.error("--threshold must be positive")
+    if args.tts_speed <= 0:
+        parser.error("--tts-speed must be positive")
     args.voice_url = _resolve_voice_url(
         args.voice_url, standalone=args.standalone or not args.live
     )
@@ -522,7 +532,11 @@ def main() -> int:
     target_rate = 16_000
     engine = GigaAMEngine(future_context_ms=args.context_ms, device=args.device)
     if args.tts_engine == "omnivoice":
-        synthesizer = OmniVoiceTTS(device=args.device or "cuda")
+        synthesizer = OmniVoiceTTS(
+            device=args.device or "cuda",
+            speed=args.tts_speed,
+            style_instruction=args.tts_style,
+        )
     elif args.tts_engine == "kokoro":
         synthesizer = KokoroTTS(speaker=args.speaker or "sveta")
     else:
