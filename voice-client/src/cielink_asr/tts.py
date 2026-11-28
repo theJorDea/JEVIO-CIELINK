@@ -8,8 +8,57 @@ import json
 import os
 import shutil
 import sys
+import warnings
 from pathlib import Path
+from threading import Event
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 from typing import Any, Callable
+
+
+class ElevenTurboTTS:
+    sample_rate = 24_000
+
+    def __init__(self, *, speaker: str | None = None) -> None:
+        self._key = os.environ.get("ELEVENLABS_API_KEY", "").strip()
+        if not self._key:
+            raise ValueError("Set ELEVENLABS_API_KEY to use ElevenLabs")
+        self.speaker = speaker or os.environ.get("ELEVENLABS_VOICE_ID") or "JBFqnCBsd6RMkjVDRZzb"
+
+    def stream(self, text: str, cancel: Event):
+        import numpy as np
+
+        voice = quote(self.speaker, safe="")
+        endpoint = f"https://api.elevenlabs.io/v1/text-to-speech/{voice}/stream?output_format=pcm_24000"
+        request = Request(
+            endpoint,
+            data=json.dumps({"text": text, "model_id": "eleven_v4_turbo", "language_code": "ru"}).encode(),
+            headers={"xi-api-key": self._key, "Content-Type": "application/json"},
+        )
+        # Keep regular chunks aligned with the 20 ms playback frames.
+        block_bytes = self.sample_rate * 80 // 1000 * 2
+        pending = bytearray()
+        with urlopen(request, timeout=2) as response:
+            if response.headers.get_content_type() != "audio/pcm":
+                raise RuntimeError("ElevenLabs did not return PCM")
+            while not cancel.is_set():
+                chunk = response.read1(8192)
+                if not chunk:
+                    break
+                pending.extend(chunk)
+                while len(pending) >= block_bytes and not cancel.is_set():
+                    yield np.frombuffer(bytes(pending[:block_bytes]), dtype="<i2").astype("float32") / 32768
+                    del pending[:block_bytes]
+            if len(pending) >= 2 and not cancel.is_set():
+                yield np.frombuffer(bytes(pending[:len(pending) // 2 * 2]), dtype="<i2").astype("float32") / 32768
+
+    def synthesize(self, text: str):
+        import numpy as np
+
+        chunks = list(self.stream(text, Event()))
+        if not chunks:
+            raise RuntimeError("ElevenLabs returned no audio")
+        return np.concatenate(chunks)
 
 
 class SileroTTS:
@@ -37,6 +86,19 @@ class SileroTTS:
         self._model = model_loader()
         self.speaker = speaker
         self.sample_rate = sample_rate
+
+    @classmethod
+    def from_cache(cls) -> SileroTTS | None:
+        import torch
+
+        package = Path(torch.hub.get_dir()) / "snakers4_silero-models_master/src/silero/model/v5_ru.pt"
+        if not package.is_file():
+            return None
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r"TypedStorage is deprecated.*",
+                                    category=UserWarning, module=r"torch\.package\.package_importer")
+            model = torch.package.PackageImporter(str(package)).load_pickle("tts_models", "model")
+        return cls(model_loader=lambda: model)
 
     def synthesize(self, text: str) -> Any:
         if not text.strip():

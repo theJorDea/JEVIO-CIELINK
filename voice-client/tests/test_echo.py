@@ -15,6 +15,10 @@ def test_tts_receives_russian_words_for_amounts_and_speeds():
 
 def test_pause_depends_on_transcript_and_speaker_pace():
     assert _turn_pause_ms('Да, оформляйте.', 1200, 0) == 800
+    assert _turn_pause_ms('Да, оформляйте.', 1200, 0, speech_ms=1800) == 1200
+    assert _turn_pause_ms('Здравствуйте!', 1200, 0) == 1200
+    assert _turn_pause_ms('Здравствуйте, хотел бы подключить.', 1200, 0) == 1800
+    assert _turn_pause_ms('Алло, как мне интернет подключить?', 1200, 0) == 1200
     assert _turn_pause_ms('Мой бюджет не больше…', 1200, 0) == 1800
     assert _turn_pause_ms('Дом 18, корпус', 1200, 0) == 1800
     assert _turn_pause_ms('Хочу подключить интернет.', 1200, 1050) == 1350
@@ -170,7 +174,7 @@ def test_live_ignores_noise_and_waits_for_an_unfinished_address(monkeypatch):
 
 
 @pytest.mark.parametrize(('partial', 'internal_pause', 'expected_ms'), [
-    ('Добрый день!', 0, 800),
+    ('Добрый день!', 0, 1200),
     ('Мой бюджет не больше', 0, 1800),
     ('Здравствуйте, я хочу…', 0, 1800),
     ('Здравствуйте.', 1000, 1300),
@@ -218,3 +222,81 @@ def test_backend_reports_only_supplied_route(capsys, route_source):
     assert [s for s in capsys.readouterr().out.splitlines() if '[route]' in s] == (
         ['[route] equipment'] if route_source else []
     )
+
+def test_echo_filter_keeps_the_caller_while_removing_delayed_playback():
+    rng = np.random.default_rng(31)
+    speaker = rng.normal(0, .1, 960).astype("float32")
+    silence = np.zeros(320, dtype="float32")
+    echo_filter = echo._PlaybackEchoFilter(np)
+    echo_filter.remove(silence, speaker[:320], .012)
+    echo_filter.remove(silence, speaker[320:640], .012)
+    delayed = speaker[171:491] * .5
+    clean = echo_filter.remove(delayed, speaker[640:], .012)
+    assert np.max(np.abs(clean)) < 1e-6
+
+    caller = rng.normal(0, .03, 320).astype("float32")
+    residual = echo_filter.remove(delayed + caller, silence, .012)
+    assert np.max(np.abs(residual - caller)) < .015
+
+
+def test_stream_resampling_keeps_the_clock_across_chunk_boundaries():
+    pcm = np.linspace(-.5, .5, 3000, dtype="float32")
+    whole = np.concatenate(list(echo._stream_resample([pcm], 24000, 44100)))
+    split = np.concatenate(list(echo._stream_resample(np.array_split(pcm, 13), 24000, 44100)))
+    np.testing.assert_allclose(whole, split, atol=1e-6)
+
+
+def test_interrupted_stream_cannot_append_audio_to_a_new_turn():
+    playback = _InterruptiblePlayback(np)
+    old = playback.start_stream(None)
+    playback.interrupt()
+    new = playback.start_stream(None)
+    out = np.empty((4, 1), dtype="float32")
+    playback.append_stream(old, np.ones(4, dtype="float32"), 4)
+    playback.finish_stream(old, failed=True)
+    playback.render(out, 4)
+    assert not out.any() and playback.speaking.is_set()
+    playback.append_stream(new, np.full(4, .5, dtype="float32"), 4)
+    playback.render(out, 4)
+    assert np.all(out == .5)
+
+def test_stream_buffers_after_a_gap_and_does_not_report_truncated_reply_delivered():
+    playback = _InterruptiblePlayback(np)
+    token = playback.start_stream(None, rebuffer_frames=2)
+    output = np.empty((4, 1), dtype="float32")
+    playback.append_stream(token, np.ones(4, dtype="float32"), 4)
+    playback.render(output, 4)
+    assert playback.events.get_nowait()[0] == "started"
+    playback.render(output, 4)
+    assert playback.events.get_nowait()[0] == "buffering"
+    playback.append_stream(token, np.ones(4, dtype="float32"), 4)
+    playback.render(output, 4)
+    assert not output.any()
+    playback.finish_stream(token, failed=True)
+    playback.render(output, 4)
+    assert output.all()
+    playback.render(output, 4)
+    assert playback.events.get_nowait()[0] == "interrupted"
+
+def test_greeting_prefix_does_not_submit_before_quiet_followup(monkeypatch):
+    frames = iter([.8] * 16 + [0] * 45 + [.4] * 4 + [.8] * 16 + [0] * 70)
+    clock = _mock_audio_input(monkeypatch, frames)
+    spoken = []
+
+    def feed(_):
+        text = 'Здравствуйте!' if clock.now < 1.5 else 'Здравствуйте, хотел бы подключить интернет.'
+        return SimpleNamespace(e2e_delta='', e2e_text=text)
+
+    session = SimpleNamespace(feed=feed, finish=lambda: feed(None))
+    def final(text):
+        spoken.append(text)
+        return 'reply', 'По какому адресу?'
+    backend = SimpleNamespace(greeting=None, final=final, send=lambda *a, **kw: None, close=lambda: None)
+    monkeypatch.setattr(echo, '_VoiceBackend', lambda _: backend)
+    with pytest.raises(StopIteration):
+        echo._run_live_conversation(
+            sample_rate=16000, engine=SimpleNamespace(new_session=lambda: session),
+            synthesizer=SimpleNamespace(sample_rate=16000, synthesize=lambda _: np.zeros(320)),
+            llm=None, system_prompt='', silence_ms=1200, threshold=.5, voice_url='ws://test',
+        )
+    assert spoken == ['Здравствуйте, хотел бы подключить интернет.']

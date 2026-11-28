@@ -19,6 +19,7 @@ def test_capture_is_numeric_loopback_only(url):
 
 
 def test_unnegotiated_recording_never_opens_audio(monkeypatch):
+    from contextlib import closing
     import websockets.sync.client
 
     closed = []
@@ -27,7 +28,7 @@ def test_unnegotiated_recording_never_opens_audio(monkeypatch):
     def connect(*args, **options):
         assert options['sock'] is sentinel
         assert options['proxy'] is None and options['additional_headers'] == {'X-Cielink-Record-Review': '1'}
-        return SimpleNamespace(recv=lambda **kw: '{"type":"ready","session_id":"abc"}', close=lambda: closed.append(1))
+        return closing(SimpleNamespace(recv=lambda **kw: '{"type":"ready","session_id":"abc"}', close=lambda: closed.append(1)))
     monkeypatch.setattr(websockets.sync.client, 'connect', connect)
     with pytest.raises(RuntimeError, match='did not authorize'):
         echo._VoiceBackend(URL, review_rate=16000)

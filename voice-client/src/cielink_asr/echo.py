@@ -9,11 +9,10 @@ import re
 import sys
 import time
 from collections import deque
+from urllib.parse import urlsplit
 from decimal import Decimal
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 from typing import Any
-
-from .llm import LLMError
 
 
 _UNFINISHED_TURN = re.compile(
@@ -21,9 +20,14 @@ _UNFINISHED_TURN = re.compile(
     r'до|не дороже|не больше|максимум|у меня|я хочу)\s*[,.…!?]*$',
     re.IGNORECASE,
 )
+_UNFINISHED_CONNECT = re.compile(
+    r'\b(?:хотел[аи]? бы|хочу|мне надо|мне нужно|можно ли|подключить|провести)\s*[,.…!?]*$', re.I
+)
+_SERVICE_WORD = re.compile(r'\b(?:интернет\w*|wi[ -]?fi|вай[ -]?фай)\b', re.I)
 _SHORT_COMPLETE_TURN = {
-    'алло', 'привет', 'здравствуйте', 'добрый день', 'доброе утро', 'добрый вечер',
-    'алло здравствуйте', 'спасибо', 'до свидания', 'сколько в месяц',
+    'спасибо', 'до свидания', 'сколько в месяц',
+    'давайте подберем', 'давайте подберём', 'ну давайте подберем', 'ну давайте подберём',
+    'да', 'да да', 'да верно', 'да правильно', 'да готов', 'да готова', 'да давайте',
     'да оформляйте', 'да подключайте', 'да проверьте адрес', 'не оформляйте',
 }
 _COMPLETE_EQUIPMENT_QUESTION = re.compile(r'^(?:а\s+)?(?:сколько стоит роутер|цена роутера|цену роутера)$')
@@ -41,19 +45,19 @@ def _spoken_numbers(text: str) -> str:
         case = 'n'
         if re.search(r'\b(?:до|в течение|около|не больше|не меньше)\s+$', prefix, re.I):
             case = 'g'
-        elif re.search(r'\b(?:внести|заплатить)\s+$', prefix, re.I):
+        elif re.search(r'\b(?:внести|заплатить|за)\s+$', prefix, re.I):
             case = 'a'
         return num2words(value, lang='ru', case=case)
 
     return _SPOKEN_NUMBER.sub(words, text)
 
 
-def _turn_pause_ms(text: str, base_ms: int, previous_pause_ms: int) -> int:
-    if _UNFINISHED_TURN.search(text):
+def _turn_pause_ms(text: str, base_ms: int, previous_pause_ms: int, speech_ms: int = 0) -> int:
+    if _UNFINISHED_TURN.search(text) or (_UNFINISHED_CONNECT.search(text) and not _SERVICE_WORD.search(text)):
         return max(base_ms + 600, previous_pause_ms + 300)
-    normalized = ' '.join(re.sub(r'[,.!?…]+', ' ', text.casefold()).split())
+    normalized = ' '.join(re.sub(r'[,.!?…–—-]+', ' ', text.casefold()).split())
     if ((normalized in _SHORT_COMPLETE_TURN or _COMPLETE_EQUIPMENT_QUESTION.fullmatch(normalized))
-            and previous_pause_ms < base_ms // 2):
+            and previous_pause_ms < base_ms // 2 and speech_ms <= base_ms):
         return min(base_ms, max(650, base_ms * 2 // 3))
     if not previous_pause_ms:
         return base_ms
@@ -72,6 +76,10 @@ class _InterruptiblePlayback:
         self._speech_end_at: float | None = None
         self._started_notified = False
         self._awaiting_audio = False
+        self._stream_cancel = Event()
+        self._rebuffer_frames = 0
+        self._rebuffering = False
+        self._stream_failed = False
 
     def _enqueue(self, audio: Any, frame_samples: int) -> None:
         for start in range(0, len(audio), frame_samples):
@@ -87,6 +95,8 @@ class _InterruptiblePlayback:
             self._enqueue(audio, frame_samples)
             self._started_notified = False
             self._awaiting_audio = more
+            self._rebuffer_frames = 0
+            self._rebuffering = self._stream_failed = False
             self.speaking.set()
 
     def append_last(self, audio: Any, frame_samples: int) -> None:
@@ -94,13 +104,38 @@ class _InterruptiblePlayback:
             self._enqueue(audio, frame_samples)
             self._awaiting_audio = False
 
+    def start_stream(self, speech_end_at: float | None, *, rebuffer_frames: int = 0) -> Event:
+        with self._lock:
+            self._stream_cancel = Event()
+            self._speech_end_at = speech_end_at
+            self._started_notified = False
+            self._awaiting_audio = True
+            self._rebuffer_frames = rebuffer_frames
+            self._rebuffering = self._stream_failed = False
+            self.speaking.set()
+            return self._stream_cancel
+
+    def append_stream(self, token: Event, audio: Any, frame_samples: int) -> None:
+        with self._lock:
+            if token is self._stream_cancel and not token.is_set():
+                self._enqueue(audio, frame_samples)
+
+    def finish_stream(self, token: Event, *, failed: bool = False) -> None:
+        with self._lock:
+            if token is not self._stream_cancel or token.is_set():
+                return
+            self._awaiting_audio = False
+            self._stream_failed = failed
+
     def interrupt(self) -> None:
         with self._lock:
+            self._stream_cancel.set()
             was_speaking = self.speaking.is_set()
             with self._frames.mutex:
                 self._frames.queue.clear()
             self._pending = self._np.empty(0, dtype="float32")
             self._awaiting_audio = False
+            self._rebuffering = self._stream_failed = False
             self.speaking.clear()
             if was_speaking:
                 self.events.put_nowait(("interrupted", None))
@@ -110,6 +145,11 @@ class _InterruptiblePlayback:
             outdata[:, 0] = 0
             return
         try:
+            if self._rebuffering:
+                if self._awaiting_audio and self._frames.qsize() < self._rebuffer_frames:
+                    outdata[:, 0] = 0
+                    return
+                self._rebuffering = False
             written = 0
             while written < frames:
                 if not len(self._pending):
@@ -128,10 +168,16 @@ class _InterruptiblePlayback:
                 self.events.put_nowait(("started", latency_ms))
             if written < frames:
                 outdata[written:, 0] = 0
-                if self._frames.empty() and not self._awaiting_audio:
-                    if self.speaking.is_set():
+                if self._frames.empty() and self.speaking.is_set():
+                    if self._awaiting_audio:
+                        if self._started_notified and self._rebuffer_frames:
+                            self._rebuffering = True
+                            self.events.put_nowait(("buffering", None))
+                    else:
                         self.speaking.clear()
-                        if self._started_notified:
+                        if self._stream_failed:
+                            self.events.put_nowait(("interrupted", None))
+                        elif self._started_notified:
                             self.events.put_nowait(("ended", None))
         finally:
             self._lock.release()
@@ -150,20 +196,23 @@ class _VoiceBackend:
             # Supplying our own numeric loopback socket forbids WebSocket redirects.
             sock = create_connection(local_target(url), timeout=10)
             try:
-                self._socket = connect(url, sock=sock, open_timeout=10, proxy=None,
-                                       additional_headers={'X-Cielink-Record-Review': '1'})
+                self._connection = connect(url, sock=sock, open_timeout=10, proxy=None,
+                                           additional_headers={'X-Cielink-Record-Review': '1'})
+                self._socket = self._connection.__enter__()
             except BaseException:
                 sock.close()
                 raise
         else:
-            self._socket = connect(url, open_timeout=10)
+            local = urlsplit(url).hostname in {'127.0.0.1', 'localhost', '::1'}
+            self._connection = connect(url, open_timeout=10, proxy=None if local else True)
+            self._socket = self._connection.__enter__()
         self._started_at = time.monotonic()
         try:
             ready = json.loads(self._socket.recv(timeout=10))
             if review_rate is not None:
                 self.capture = ReviewCapture(url, ready, review_rate)
         except BaseException:
-            self._socket.close()
+            self.close()
             raise
         self.greeting = ready.get('greeting')
         if ready.get('type') == 'ready':
@@ -202,7 +251,7 @@ class _VoiceBackend:
                 raise RuntimeError(message.get("message", "voice backend error"))
 
     def close(self) -> None:
-        self._socket.close()
+        self._connection.__exit__(None, None, None)
 
 
 def _record_utterance(sample_rate: int) -> Any:
@@ -246,6 +295,62 @@ def _resample(audio: Any, source_rate: int, target_rate: int) -> Any:
     )
 
 
+class _PlaybackEchoFilter:
+    """Reduce the part of the microphone frame correlated with recent speaker output."""
+
+    def __init__(self, np: Any) -> None:
+        self._np = np
+        self._reference = deque(maxlen=13)  # Current output plus 240 ms for device delay.
+        from scipy.signal import correlate
+
+        self._correlate = correlate
+
+    def remove(self, mic: Any, output: Any, threshold: float) -> Any:
+        self._reference.append(output)
+        np = self._np
+        mic_power = float(np.dot(mic, mic))
+        if mic_power < threshold ** 2 * len(mic) or mic_power < 1e-8:
+            return mic
+        if not any(np.any(frame) for frame in self._reference):
+            return mic
+        reference = np.concatenate(tuple(self._reference))
+        cross = self._correlate(reference, mic, mode="valid", method="fft")
+        energy = np.concatenate(([0.0], np.cumsum(reference ** 2, dtype="float64")))
+        ref_power = energy[len(mic):] - energy[:-len(mic)]
+        match = cross ** 2 / np.maximum(ref_power * mic_power, 1e-12)
+        start = int(np.argmax(match))
+        if match[start] < 0.24 or ref_power[start] < 1e-8:
+            return mic
+        echo = reference[start:start + len(mic)] * (cross[start] / ref_power[start])
+        return (mic - echo).astype("float32", copy=False)
+
+
+def _stream_resample(chunks: Any, source_rate: int, target_rate: int):
+    """Resample on a continuous clock, carrying a boundary sample across chunks."""
+    import numpy as np
+
+    if source_rate == target_rate:
+        yield from chunks
+        return
+    source_count = 0
+    output_count = 0
+    previous = None
+    ratio = source_rate / target_rate
+    for chunk in chunks:
+        start = source_count
+        source_count += len(chunk)
+        if previous is not None:
+            chunk = np.concatenate((previous, chunk))
+            start -= 1
+        end = (source_count - 1) * target_rate // source_rate + 1
+        positions = np.arange(output_count, end) * ratio - start
+        audio = np.interp(positions, np.arange(len(chunk)), chunk).astype("float32")
+        previous = chunk[-1:]
+        output_count = end
+        if len(audio):
+            yield audio
+
+
 def _resolve_voice_url(
     voice_url: str | None, *, standalone: bool, env: dict[str, str] | None = None
 ) -> str | None:
@@ -270,6 +375,7 @@ def _run_live_conversation(
     threshold: float,
     voice_url: str | None = None,
     record_review: bool = False,
+    fallback_tts: Any = None,
 ) -> None:
     import numpy as np
     import sounddevice as sd
@@ -281,6 +387,9 @@ def _run_live_conversation(
     input_frames: queue.Queue[Any] = queue.Queue(maxsize=256)
     dropped_input = Event()
     playback = _InterruptiblePlayback(np)
+    echo_filter = _PlaybackEchoFilter(np)
+    streaming_tts = hasattr(synthesizer, "stream")
+    barge_in_frames = 4 if streaming_tts else 6
     if record_review:
         backend = _VoiceBackend(voice_url, review_rate=sample_rate)
         capture = backend.capture
@@ -314,27 +423,77 @@ def _run_live_conversation(
         offset = backend.offset_ms() if capture and capture.offsets is None else 0
         if status:
             audio_warnings.append(status)
+        playback.render(outdata, frames)
         try:
-            input_frames.put_nowait((time.monotonic(), indata[:, 0].copy()))
+            input_frames.put_nowait((time.monotonic(), indata[:, 0].copy(), outdata[:, 0].copy()))
         except queue.Full:
             dropped_input.set()
 
-        playback.render(outdata, frames)
         if capture:
             capture.append(indata[:, 0], outdata[:, 0], time_info, offset, status)
 
-    def synthesize(text: str):
-        speech = synthesizer.synthesize(text)
+    def synthesize(text: str, voice: Any = synthesizer):
+        speech = voice.synthesize(text)
         if isinstance(speech, torch.Tensor):
             speech = speech.detach().cpu().numpy()
         audio = np.asarray(speech, dtype="float32").reshape(-1)
-        return _resample(audio, synthesizer.sample_rate, sample_rate)
+        return _resample(audio, voice.sample_rate, sample_rate)
 
     def queue_speech(text: str, speech_end_at: float | None = None) -> None:
         started = time.monotonic()
         spoken = _spoken_numbers(text)
         if backend and spoken != text:
             print(f'[Текст озвучки] {spoken}')
+        if streaming_tts:
+            cancel = playback.start_stream(speech_end_at, rebuffer_frames=7)
+
+            def download() -> None:
+                buffered = False
+                failed = False
+                try:
+                    stream = synthesizer.stream(spoken, cancel)
+                    pending = np.empty(0, dtype="float32")
+                    for chunk in _stream_resample(stream, synthesizer.sample_rate, sample_rate):
+                        if cancel.is_set():
+                            return
+                        pending = np.concatenate((pending, chunk))
+                        ready = len(pending) // frame_samples * frame_samples
+                        minimum = frame_samples if buffered else 7 * frame_samples
+                        if ready < minimum:
+                            continue
+                        playback.append_stream(cancel, pending[:ready], frame_samples)
+                        pending = pending[ready:]
+                        if not buffered:
+                            print(f'[Первый буфер ElevenLabs PCM] {round((time.monotonic() - started) * 1000)} мс')
+                            buffered = True
+                    if cancel.is_set():
+                        return
+                    if len(pending):
+                        playback.append_stream(cancel, pending, frame_samples)
+                        if not buffered:
+                            print(f'[Первый буфер ElevenLabs PCM] {round((time.monotonic() - started) * 1000)} мс')
+                        buffered = True
+                    if not buffered:
+                        raise RuntimeError("пустой поток аудио")
+                except Exception as exc:
+                    if cancel.is_set():
+                        return
+                    print(f'[ElevenLabs] {exc}', file=sys.stderr)
+                    failed = True
+                    if not buffered and fallback_tts:
+                        try:
+                            audio = synthesize(spoken, fallback_tts)
+                            playback.append_stream(cancel, audio, frame_samples)
+                            failed = not len(audio)
+                            if not failed and not cancel.is_set():
+                                print('[Озвучка] Резервный голос Silero.')
+                        except Exception as fallback_error:
+                            print(f'[Silero] {fallback_error}', file=sys.stderr)
+                finally:
+                    playback.finish_stream(cancel, failed=failed)
+
+            Thread(target=download, daemon=True, name="eleven-tts").start()
+            return
         parts = re.split(r'(?<=[.!?])\s+', spoken, maxsplit=2) if len(spoken) >= 180 else [spoken]
         if len(parts) == 3:
             playback.play(synthesize(' '.join(parts[:2])), frame_samples, more=True,
@@ -368,15 +527,14 @@ def _run_live_conversation(
             session = None
             pending_audio = np.empty(0, dtype="float32")
             active = False
+            first_speech_at = 0.0
             silence_frames = 0
             previous_pause_ms = 0
             onset_frames: list[Any] = []
             partial_text = ''
 
             while True:
-                captured_at, frame = input_frames.get()
-                if audio_warnings:
-                    print(f'Audio warning: {audio_warnings.popleft()}', file=sys.stderr)
+                captured_at, frame, output = input_frames.get()
                 if dropped_input.is_set():
                     dropped_input.clear()
                     while True:
@@ -396,11 +554,20 @@ def _run_live_conversation(
                         "Неполная реплика отброшена, продолжаю слушать."
                     )
                     continue
+                # Keep quiet syllables at the end of a phrase. Starting a turn
+                # still requires the normal threshold, including during playback.
+                current_threshold = threshold * .72 if active and silence_frames < 10 else threshold
+                frame = echo_filter.remove(frame, output, current_threshold)
+                if audio_warnings:
+                    print(f'Audio warning: {audio_warnings.popleft()}', file=sys.stderr)
                 while True:
                     try:
                         event, latency_ms = playback.events.get_nowait()
                     except queue.Empty:
                         break
+                    if event == "buffering":
+                        print('[Озвучка] Буфер опустел, ждём следующие аудиоданные.')
+                        continue
                     if latency_ms is not None:
                         print(f'[Последний речевой кадр VAD → первый выходной callback с PCM] '
                               f'{latency_ms} мс')
@@ -408,7 +575,7 @@ def _run_live_conversation(
                         backend.send(f"playback_{event}", reply_id=active_reply_id)
                         if event in ("ended", "interrupted"):
                             active_reply_id = None
-                is_speech = float(np.sqrt(np.mean(np.square(frame)))) >= threshold
+                is_speech = float(np.sqrt(np.mean(np.square(frame)))) >= current_threshold
 
                 if not active:
                     if not is_speech:
@@ -416,12 +583,13 @@ def _run_live_conversation(
                         continue
                     onset_frames.append(frame)
                     playing = playback.speaking.is_set()
-                    if len(onset_frames) < (6 if playing else 3):
+                    if len(onset_frames) < (barge_in_frames if playing else 3):
                         continue
                     if playing:
                         playback.interrupt()
                         print("\nInterrupted.")
                     active = True
+                    first_speech_at = captured_at - (len(onset_frames) - 1) * frame_ms / 1000
                     session = engine.new_session()
                     silence_frames = 0
                     previous_pause_ms = 0
@@ -448,13 +616,16 @@ def _run_live_conversation(
                     silence_frames = 0
                     continue
                 silence_frames += 1
-                pause_ms = _turn_pause_ms(partial_text, silence_ms, previous_pause_ms)
+                speech_ms = round((last_speech_at - first_speech_at) * 1000) + frame_ms
+                pause_ms = _turn_pause_ms(partial_text, silence_ms, previous_pause_ms, speech_ms)
                 if silence_frames * frame_ms < pause_ms:
                     continue
 
                 asr_started = time.monotonic()
                 if len(pending_audio):
-                    session.feed(torch.from_numpy(_resample(pending_audio, sample_rate, 16_000)))
+                    tail = session.feed(torch.from_numpy(_resample(pending_audio, sample_rate, 16_000)))
+                    if tail.e2e_delta:
+                        print(tail.e2e_delta, end="", flush=True)
                     pending_audio = np.empty(0, dtype="float32")
                 final = session.finish()
                 if final.e2e_delta:
@@ -475,7 +646,7 @@ def _run_live_conversation(
                     llm_answered = False
                     if consultation:
                         turn = consultation.process(transcript)
-                        reply = turn.reply or 'Могу уточнить адрес в справочнике. Цены и возможность подключения здесь не подтверждаются.'
+                        reply = turn.reply
                         llm_answered = bool(turn.reply)
                     if llm and not llm_answered and (
                         not consultation or not consultation.connection_requested
@@ -507,6 +678,7 @@ def _run_live_conversation(
                     print(f"Assistant: {reply}")
                 queue_speech(reply, last_speech_at)
     finally:
+        playback.interrupt()
         try:
             if capture and capture.count:
                 capture.upload()
@@ -524,13 +696,10 @@ def main() -> int:
     parser.add_argument("--context-ms", type=int, choices=(160, 320, 640), default=320)
     parser.add_argument("--device", help="Torch device, such as cpu or cuda")
     parser.add_argument(
-        "--tts-engine", choices=("omnivoice", "qwen", "kokoro", "silero"), default="omnivoice",
-        help="local speech synthesis engine",
+        "--tts-engine", choices=("omnivoice", "qwen", "kokoro", "silero", "eleven-v4-turbo"), default="omnivoice",
+        help="speech synthesis engine",
     )
-    parser.add_argument(
-        "--speaker",
-        help="Kokoro-RU: sveta, masha, dima. Silero: baya. Qwen3-TTS: Uncle_Fu, Ryan, Aiden, etc.",
-    )
+    parser.add_argument("--speaker", help="Kokoro, Silero or Qwen speaker name, or ElevenLabs voice ID")
     parser.add_argument(
         "--tts-speed", type=float, default=1.0,
         help="OmniVoice speaking speed, for example 0.9 or 1.1",
@@ -582,7 +751,7 @@ def main() -> int:
         import torch
 
         from .streaming import GigaAMEngine
-        from .tts import KokoroTTS, OmniVoiceTTS, Qwen3TTSTTS, SileroTTS
+        from .tts import ElevenTurboTTS, KokoroTTS, OmniVoiceTTS, Qwen3TTSTTS, SileroTTS
         from .llm import (
             CONNECTION_ASSISTANT_SYSTEM_PROMPT,
             ChatClient,
@@ -596,6 +765,18 @@ def main() -> int:
         )
         print(str(exc), file=sys.stderr)
         return 2
+
+    fallback_tts = None
+    if args.tts_engine == "eleven-v4-turbo":
+        try:
+            synthesizer = ElevenTurboTTS(speaker=args.speaker)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.live:
+            try:
+                fallback_tts = SileroTTS.from_cache()
+            except Exception as exc:
+                print(f"Silero fallback unavailable: {exc}", file=sys.stderr)
 
     input_device = sd.query_devices(kind="input")
     source_rate = int(input_device["default_samplerate"])
@@ -616,7 +797,7 @@ def main() -> int:
         )
     elif args.tts_engine == "kokoro":
         synthesizer = KokoroTTS(speaker=args.speaker or "sveta")
-    else:
+    elif args.tts_engine == "silero":
         synthesizer = SileroTTS(speaker=args.speaker or "baya")
     try:
         llm = ChatClient.from_env()
@@ -655,6 +836,7 @@ def main() -> int:
                     threshold=args.threshold,
                     voice_url=args.voice_url,
                     record_review=args.record_review,
+                    fallback_tts=fallback_tts,
                 )
             except (KeyboardInterrupt, EOFError):
                 print()
