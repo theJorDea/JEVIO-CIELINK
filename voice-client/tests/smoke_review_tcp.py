@@ -1,4 +1,4 @@
-r"""Opt-in two-repo review smoke. From PR18 (sibling jevio-pr17-review):
+r"""Opt-in two-repo review smoke. From PR18 (sibling jevio-backend-review):
 
     .\.venv\Scripts\python.exe tests/smoke_review_tcp.py
 
@@ -84,10 +84,10 @@ def exercise(port):
 
 
 def run(app, root):
-    pr17 = Path(__file__).resolve().parents[2] / 'jevio-pr17-review'
-    python = pr17 / '.venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+    backend = Path(__file__).resolve().parents[2]
+    python = backend / '.venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
     env = {k: os.environ[k] for k in ('SystemRoot', 'PATH', 'TEMP', 'TMP') if k in os.environ}
-    env.update(PYTHONPATH=str(pr17), PYTHONDONTWRITEBYTECODE='1', CIELINK_MODE='training',
+    env.update(PYTHONPATH=str(backend), PYTHONDONTWRITEBYTECODE='1', CIELINK_MODE='training',
                CIELINK_ALLOW_RAW_RECORDINGS='1', CIELINK_REVIEW_DB=str(root / 'review.db'),
                CIELINK_RECORDINGS_DIR=str(root / 'recordings'))
     with subprocess.Popen([python, Path(__file__).resolve(), '--serve', app], cwd=root,
