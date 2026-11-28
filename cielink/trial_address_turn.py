@@ -59,6 +59,8 @@ class AddressDraft:
             else:
                 street = None
 
+        # Apartments are outside the house-level coverage lookup.
+        detail = re.sub(r'[, ]+(?:там\s+)?квартир[ауы]?\s+(?:[0-9]+[а-я]?|[а-яё -]+)$', '', detail)
         base, marker, suffix = detail.partition('корпус')
         base = base.strip(' ,')
         marked_house = base.startswith('дом ')
@@ -71,7 +73,9 @@ class AddressDraft:
                 # Keep only an explicitly labelled street, never a stale number.
                 self.house = self.corpus = None
                 self.street = street if phrase.startswith('улица ') else None
-                return 'ask', 'Какой номер дома?' if self.street else _FULL_PROMPT
+                if self.street:
+                    return 'ask', f'Записал: {self.street}. Какой номер дома?'
+                return 'ask', _FULL_PROMPT
             return None
         if marker and not corpus:
             return None

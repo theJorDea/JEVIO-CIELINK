@@ -8,3 +8,11 @@ __pycache__/
 node_modules/
 dist/
 local-data/
+*.py[cod]
+*.egg-info/
+venv/
+*.wav
+*.mp3
+*.flac
+*.ogg
+.venv-qwen/

@@ -4,6 +4,7 @@ const outcomes: Record<string, string> = {
   order: 'Заявка на подключение',
   coverage_request: 'Запрос покрытия',
   handoff: 'Передан оператору',
+  demo_application: 'Учебная заявка',
   no_action: 'Без заявки',
   engine_failure: 'Ошибка связи',
   disconnected: 'Связь прервана',

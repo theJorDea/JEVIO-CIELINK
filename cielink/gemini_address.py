@@ -30,5 +30,6 @@ async def check_address(text: str) -> dict:
                                                    on_date=date.fromisoformat(quotes.version),
                                                    catalog_version=quotes.version))
             if isinstance(quote, Offers):
-                result['offer'] = quote.offers[0].model_dump(mode='json')
+                result['offers'] = [offer.model_dump(mode='json') for offer in quote.offers]
+                result['offer'] = result['offers'][0]
         return result

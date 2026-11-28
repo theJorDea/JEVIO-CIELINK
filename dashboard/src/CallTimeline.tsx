@@ -16,6 +16,7 @@ const eventNames = new Map(Object.entries({
   reply_generated: 'Ответ ассистента подготовлен', playback_started: 'Начало воспроизведения ответа',
   playback_ended: 'Ответ воспроизведён', playback_interrupted: 'Воспроизведение ответа прервано',
   text_displayed: 'Ответ показан текстом', offer_verified: 'Предложение проверено',
+  demo_application_confirmed: 'Учебная заявка подтверждена',
   barge_in: 'Клиент перебил ассистента',
 }));
 
