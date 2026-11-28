@@ -49,11 +49,12 @@ cielink-echo
 
 `cielink-echo` запускает локальный push-to-talk тест. Нажмите Enter, произнесите фразу, нажмите Enter ещё раз и дождитесь воспроизведения распознанного текста. По умолчанию используется OmniVoice на CUDA с одним повторно используемым эталоном мужского взрослого голоса; Kokoro-RU и Silero V5 остаются доступны через `--tts-engine kokoro` и `--tts-engine silero`. Модель загружается при первом запуске в cache Hugging Face. Веса OmniVoice распространяются по CC-BY-NC, поэтому этот выбор предназначен для локальной оценки, а не коммерческого запуска. Тестовая запись остаётся в памяти процесса и не сохраняется в файл.
 
-Qwen3-TTS 12Hz 0.6B CustomVoice доступна как альтернативный русский движок с мужским пресетом `Uncle_Fu`. Установите дополнительный пакет и запустите тест:
+Qwen3-TTS 12Hz 0.6B CustomVoice доступна как альтернативный русский движок с мужским пресетом `Uncle_Fu`. У неё отдельное окружение, потому что текущая версия `qwen-tts` требует Transformers 4.57, а OmniVoice — Transformers 5.x:
 
 ```powershell
-python -m pip install -e ".[qwen-tts]"
-cielink-echo --live --tts-engine qwen --speaker Uncle_Fu --tts-speed 0.9 --tts-style "спокойный, уверенный, интеллигентный тон"
+python -m venv --system-site-packages .venv-qwen
+.\.venv-qwen\Scripts\python.exe -m pip install -e ".[qwen-tts]"
+.\.venv-qwen\Scripts\cielink-echo.exe --live --tts-engine qwen --speaker Uncle_Fu --tts-speed 0.9 --tts-style "спокойный, уверенный, интеллигентный тон"
 ```
 
 При первом запуске PyTorch и веса Qwen загружаются в cache. Локальная интеграция вызывает синтез целого ответа перед воспроизведением. Заявленные Qwen 97 мс относятся к потоковому интерфейсу модели и не являются замером задержки этого CLI. Веса модели распространяются по Apache-2.0.
