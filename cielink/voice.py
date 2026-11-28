@@ -2,6 +2,7 @@
 import asyncio
 from copy import copy
 import json
+import re
 from .consent import ConfirmedDialogue
 from .crm import OperationStore
 from . import review_recording
@@ -21,22 +22,34 @@ from fastapi.responses import FileResponse
 from pydantic import Field, NonNegativeInt, TypeAdapter, ValidationError
 
 from .domain import Contract, SessionContext, SessionState, PartialInput, FinalInput, handle_input
+from .voice_llm import VoiceLLM, VoiceLLMError
 
 STATIC = Path(__file__).with_name('static')
 router = APIRouter()
 router.include_router(review_recording.router)
 
+_SUPPORTED_REGION = re.compile(
+    r'\b(?:санкт[- ]петербург\w*|спб|ленинградск\w*\s+област\w*|ленобласт\w*)\b',
+    re.IGNORECASE,
+)
+_OUT_OF_SCOPE_REGION = re.compile(
+    r'\b(?:москв\w*|московск\w*\s+област\w*|новосибирск\w*|екатеринбург\w*|'
+    r'казан\w*|краснодар\w*|соч\w*|псковск\w*|мурманск\w*|вологодск\w*)\b',
+    re.IGNORECASE,
+)
+
 
 class VoiceConfig(Contract):
     stt: Literal['browser', 'text']
     tts: Literal['browser', 'text']
-    llm: Literal['rules']
+    llm: Literal['rules', 'ollama', 'openai-compatible', 'none']
     mode: Literal['sequential', 'early', 'speculative']
 
     @classmethod
     def load(cls):
         return cls(stt=os.getenv('CIELINK_STT', 'browser'), tts=os.getenv('CIELINK_TTS', 'browser'),
-                   llm=os.getenv('CIELINK_LLM', 'rules'), mode=os.getenv('CIELINK_READ_MODE', 'speculative'))
+                   llm=os.getenv('CIELINK_LLM_PROVIDER', os.getenv('CIELINK_LLM', 'rules')),
+                   mode=os.getenv('CIELINK_READ_MODE', 'speculative'))
 
 
 class Playback(Contract):
@@ -64,6 +77,12 @@ class _VoiceConsultation(Consultation):
     read_only = False
     obsolete = False
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.voice_llm = VoiceLLM.from_env()
+        self.voice_history: list[dict[str, str]] = []
+        self.hangup_requested = False
+
     async def _resolve(self, phrase):
         result = await super()._resolve(phrase)
         if self.obsolete:
@@ -87,6 +106,10 @@ class _VoiceConsultation(Consultation):
             return ('Да, я вас слышу. Чем могу помочь?' if text.casefold().startswith('ал')
                     else 'Здравствуйте! Чем могу помочь?')
         text = body
+        if _OUT_OF_SCOPE_REGION.search(text) and not _SUPPORTED_REGION.search(text):
+            self.route = 'local:scope'
+            return ('Сейчас я помогаю только с подключением в Санкт-Петербурге и Ленинградской области. '
+                    'Назовите адрес в этом регионе, если хотите проверить подключение.')
         self.route = local_route(text)
         if payment_request(text):
             return payment_answer(text)
@@ -96,14 +119,52 @@ class _VoiceConsultation(Consultation):
         answer = await super().respond(state, text)
         if 'equipment' in self.lookup_trace or (self.discussing_equipment and self.proposed_action == 'handoff'):
             self.route = 'local:equipment'
+        if self._can_use_freeform(answer):
+            try:
+                answer = await asyncio.to_thread(
+                    self.voice_llm.respond,
+                    text,
+                    context=self._voice_context(state),
+                    history=self.voice_history,
+                )
+                self.route = 'llm:conversation'
+            except VoiceLLMError:
+                pass
+        self.voice_history.extend([{'role': 'user', 'content': text}, {'role': 'assistant', 'content': answer}])
+        del self.voice_history[:-8]
         return answer
+
+    def _can_use_freeform(self, answer: str) -> bool:
+        if not self.voice_llm or self.proposed_action or self.lookup_trace:
+            return False
+        return answer in {
+            'Не совсем понял вопрос. Можете сказать чуть иначе?',
+            'Не совсем понял. Повторите, пожалуйста.',
+            'Вы хотите подключить интернет или у вас вопрос по уже подключённому?',
+            'Подскажу. По какому адресу вы хотите подключить интернет?',
+            'Что хотите узнать по этому адресу — цену, скорость или условия подключения?',
+        }
+
+    def _voice_context(self, state) -> str:
+        return (
+            f'адрес={self.describe(state.address) if state.address else "не найден"}; '
+            f'предложение={"есть" if state.active_offer else "нет"}; '
+            f'тип канала={state.context.channel}'
+        )
 
 
 async def _routed_turn(dialogue, rules, state, text):
     # Keep proposal invalidation, delivery and transaction semantics owned by
     # ConfirmedDialogue. A branch which never enters consultation is local CRM.
-    rules.route = 'local:crm'
+    rules.hangup_requested = False
     body, social = split_social(text)
+    if social == 'local:farewell':
+        rules.route = social
+        rules.hangup_requested = True
+        dialogue.proposal = None
+        answer = await dialogue.respond(state, text)
+        return answer, rules.route
+    rules.route = 'local:crm'
     answer = await dialogue.respond(state, text if social else body)
     return answer, rules.route
 
@@ -149,6 +210,7 @@ async def voice_socket(ws: WebSocket):
         nonlocal pending, active_reply, started, spoken_offer, spoken_text, seq
         text, route = pending.result()
         pending = None
+        action = 'hangup' if rules.hangup_requested else 'continue'
         active_reply, started = uuid4().hex, False
         spoken_text = text
         spoken_offer = state.active_offer.model_dump(mode='json') if state.active_offer else None
@@ -163,8 +225,11 @@ async def voice_socket(ws: WebSocket):
                             'operation': ({'type': consultation.receipt.operation_type,
                                            'number': consultation.receipt.spoken_reference}
                                           if consultation.receipt else None)}})
-        await ws.send_json({'type': 'reply', 'text': text, 'reply_id': active_reply,
-                            'input_offset_ms': reply_offset, 'route': route})
+        reply_payload = {'type': 'reply', 'text': text, 'reply_id': active_reply,
+                         'input_offset_ms': reply_offset, 'route': route}
+        if action == 'hangup':
+            reply_payload['action'] = action
+        await ws.send_json(reply_payload)
         with CancelScope(shield=True):
             await record('reply_generated', reply_offset, text)
 
@@ -263,10 +328,13 @@ async def voice_socket(ws: WebSocket):
                 else:
                     await asyncio.gather(pending, return_exceptions=True)
             receipt = asdict(consultation.receipt) if consultation.receipt else None
-            outcome = receipt['operation_type'] if receipt else ('no_action' if consultation.finished else 'disconnected')
+            outcome = receipt['operation_type'] if receipt else (
+                'no_action' if consultation.finished or rules.hangup_requested else 'disconnected'
+            )
             await asyncio.to_thread(review.finish_session, sid, outcome, receipt=receipt,
                                     offer=spoken_offer, coverage_status=rules.coverage_status,
-                                    address=rules.describe(state.address) if state.address else None)
+                                    address=(rules.describe(state.address) if state.address
+                                             else rules.unresolved_address))
             await rules.reads.close()
             if retired:
                 await asyncio.gather(*retired, return_exceptions=True)

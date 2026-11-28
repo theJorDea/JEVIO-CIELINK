@@ -44,3 +44,20 @@ test('reject malformed previews and findings; accept legacy and nullable facts',
   const old = { id: 'old', phone: null, connection_type: null, events: [], findings: [] };
   assert.deepEqual(sessionDetail(old), old);
 });
+test('accepts a structured workflow and rejects malformed tasks', () => {
+  const detail = {
+    id: 'workflow',
+    workflow: {
+      status: 'ready',
+      open: 1,
+      priority: 'high',
+      tasks: [{
+        id: 'coverage-check', kind: 'coverage_check', priority: 'high', status: 'open',
+        title: 'Проверить покрытие', detail: 'Нужна проверка', action: 'Открыть',
+        source_event: { type: 'final', offset_ms: 12 },
+      }],
+    },
+  };
+  assert.equal(sessionDetail(detail).workflow.tasks[0].kind, 'coverage_check');
+  assert.throws(() => sessionDetail({ ...detail, workflow: { ...detail.workflow, open: '1' } }));
+});

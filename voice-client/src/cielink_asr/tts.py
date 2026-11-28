@@ -24,23 +24,42 @@ class ElevenTurboTTS:
         if not self._key:
             raise ValueError("Set ELEVENLABS_API_KEY to use ElevenLabs")
         self.speaker = speaker or os.environ.get("ELEVENLABS_VOICE_ID") or "JBFqnCBsd6RMkjVDRZzb"
+        self._unavailable: str | None = None
 
     def stream(self, text: str, cancel: Event):
         import numpy as np
+
+        if self._unavailable:
+            raise RuntimeError(self._unavailable)
 
         voice = quote(self.speaker, safe="")
         endpoint = f"https://api.elevenlabs.io/v1/text-to-speech/{voice}/stream?output_format=pcm_24000"
         request = Request(
             endpoint,
             data=json.dumps({"text": text, "model_id": "eleven_v4_turbo", "language_code": "ru"}).encode(),
-            headers={"xi-api-key": self._key, "Content-Type": "application/json"},
+            headers={
+                "xi-api-key": self._key,
+                "Content-Type": "application/json",
+                "Accept": "audio/pcm",
+                "User-Agent": "cielink-voice-client/0.1",
+            },
         )
         # Keep regular chunks aligned with the 20 ms playback frames.
         block_bytes = self.sample_rate * 80 // 1000 * 2
         pending = bytearray()
         with urlopen(request, timeout=2) as response:
-            if response.headers.get_content_type() != "audio/pcm":
-                raise RuntimeError("ElevenLabs did not return PCM")
+            content_type = response.headers.get_content_type()
+            if content_type != "audio/pcm":
+                preview = response.read(2048).decode("utf-8", "replace")
+                if "Access restricted" in preview or "restrict access" in preview:
+                    self._unavailable = (
+                        "ElevenLabs access is restricted in this region. "
+                        "Use a supported network region or a local TTS engine."
+                    )
+                    raise RuntimeError(self._unavailable)
+                raise RuntimeError(
+                    f"ElevenLabs returned {content_type or 'unknown content'} instead of PCM"
+                )
             while not cancel.is_set():
                 chunk = response.read1(8192)
                 if not chunk:

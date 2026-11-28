@@ -1,6 +1,24 @@
 """Local training API. Run with: uv run uvicorn cielink.api:app."""
 import os
+from pathlib import Path
 from fastapi import FastAPI
+
+
+def _load_env() -> None:
+    candidates = [Path.cwd() / '.env', Path(__file__).resolve().parents[1] / '.env']
+    path = next((candidate for candidate in candidates if candidate.is_file()), None)
+    if path is None:
+        return
+    for raw in path.read_text(encoding='utf-8-sig').splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        name, value = line.split('=', 1)
+        value = value.strip().strip('"\'')
+        os.environ.setdefault(name.strip(), value)
+
+
+_load_env()
 
 
 def create_app() -> FastAPI:

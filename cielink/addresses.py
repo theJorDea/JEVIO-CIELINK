@@ -130,6 +130,17 @@ class DemoAddressAdapter(FixtureAddressAdapter):
         street, detail = FixtureAddressAdapter.split_street(normalized)
         if street and (not detail or FixtureAddressAdapter.split_house(detail)[0]):
             return street, detail
+        normalized = re.sub(
+            r'\b(улице|проспекте|переулке|бульваре|набережной|площади)\b',
+            lambda match: {
+                'улице': 'улица', 'проспекте': 'проспект', 'переулке': 'переулок',
+                'бульваре': 'бульвар', 'набережной': 'набережная', 'площади': 'площадь',
+            }[match[1]],
+            normalized,
+        )
+        street, detail = FixtureAddressAdapter.split_street(normalized)
+        if street and (not detail or FixtureAddressAdapter.split_house(detail)[0]):
+            return street, detail
         boundary = _HOUSE_START.search(normalized)
         name = normalized[:boundary.start()] if boundary else normalized
         match = _EXPLICIT.fullmatch(name)

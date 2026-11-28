@@ -26,6 +26,13 @@ export const statuses: Record<string, string> = {
   unavailable: 'Недоступно',
   unknown: 'Не определено',
 };
+export const workflowKinds: Record<string, string> = {
+  follow_up: 'Связаться с клиентом',
+  operator_review: 'Проверка передачи',
+  coverage_check: 'Проверка покрытия',
+  crm_verification: 'Проверка CRM',
+  quality_review: 'Проверка качества',
+};
 export const localize = (value: string | null | undefined) =>
   value ? (Object.hasOwn(statuses, value) ? statuses[value] : value) : 'Нет данных';
 export const callTitle = (s: Summary) => (s.number == null ? 'Звонок без номера' : `Звонок № ${s.number}`);

@@ -6,7 +6,7 @@ import { Waveform } from './Waveform';
 import { duration as clock } from './journal';
 import './CallTimeline.css';
 
-type Props = { session: SessionDetail; analysis?: Analysis };
+type Props = { session: SessionDetail; analysis?: Analysis; onJumpReady?: (jump: (ms: number) => void) => void };
 type Clip = { role: string; url: string; start: number };
 type Loaded = Clip & { buffer: AudioBuffer };
 const roleName = (role: string) => ['caller', 'customer', 'user'].includes(role) ? 'Клиент' : ['assistant','agent'].includes(role) ? 'Ассистент' : role;
@@ -28,7 +28,7 @@ export function CallTimeline(props: Props) {
   return <Review key={JSON.stringify([props.session.id, clips])} {...props} clips={clips} missing={tracks.length - clips.length} />;
 }
 
-function Review({ session, analysis, clips: initialClips, missing }: Props & { clips: Clip[]; missing: number }) {
+function Review({ session, analysis, onJumpReady, clips: initialClips, missing }: Props & { clips: Clip[]; missing: number }) {
   const [clips] = useState(initialClips);
   const [loaded, setLoaded] = useState<Loaded[]>([]);
   const [loading, setLoading] = useState(clips.length > 0);
@@ -164,6 +164,9 @@ function Review({ session, analysis, clips: initialClips, missing }: Props & { c
       if (list && item) list.scrollTop += item.getBoundingClientRect().top - list.getBoundingClientRect().top;
     }
   }
+  useEffect(() => {
+    onJumpReady?.(jump);
+  });
   const percent = (ms: number) => `${duration ? 100 * ms / duration : 0}%`;
   return <section className="ct" aria-label="Запись и расшифровка звонка">
     <div className="ct-player" ref={player}>

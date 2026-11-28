@@ -2,6 +2,7 @@ import asyncio
 from uuid import uuid4
 import pytest
 from cielink.domain import SessionState, SessionContext
+from cielink.domain import UnresolvedAddress
 from cielink.consultation import Consultation
 from cielink.consent import ConfirmedDialogue
 from cielink.quotes import FixtureQuoteAdapter
@@ -195,3 +196,72 @@ def test_explicit_handoff_or_refusal(case):
     assert say('да оформляйте') == prompt and store.lookup_operation(key) is None
     say('не надо'); say('да')
     assert d.finished and store.lookup_operation(key) is None
+
+
+def test_unknown_full_address_can_be_sent_for_manual_coverage_check(case, monkeypatch):
+    d, say, store = case
+
+    async def unresolved(_phrase):
+        return UnresolvedAddress(status='not_found')
+
+    monkeypatch.setattr(d.consultation, '_resolve', unresolved)
+    prompt = say('Учебная улица, дом 999, корпус 4')
+
+    assert 'ручную проверку' in prompt
+    assert d.proposal is not None and d.proposal.kind == 'coverage_request'
+    assert d.proposal.terms['address'] is None
+    assert d.proposal.terms['address_text'] == 'учебная улица дом 999 корпус 4'
+    d.delivered()
+    receipt_text = say('Да, проверьте адрес')
+    receipt = store.lookup_operation(d.proposal.key)
+    assert receipt is not None and receipt.operation_type == 'coverage_request'
+    assert receipt.confirmed_terms['address_text'] == 'учебная улица дом 999 корпус 4'
+    assert receipt_text.startswith('Сохранено. Номер')
+
+
+def test_unknown_spoken_address_with_intro_can_be_sent_for_manual_check(case):
+    d, say, store = case
+
+    prompt = say('Так ладно, я живу на улице Гитлера, дом 3, квартира 49')
+
+    assert 'ручную проверку' in prompt
+    assert d.proposal is not None and d.proposal.kind == 'coverage_request'
+    d.delivered()
+    receipt_text = say('Да, проверьте адрес')
+    receipt = store.lookup_operation(d.proposal.key)
+    assert receipt is not None and receipt.operation_type == 'coverage_request'
+    assert receipt_text.startswith('Сохранено. Номер')
+
+
+def test_unrelated_how_much_question_is_not_a_tariff_query(case):
+    d, say, _ = case
+
+    answer = say('Сколько будет 3 плюс 2?')
+
+    assert 'Цена зависит от адреса' not in answer
+    assert d.proposal is None
+
+
+def test_address_intro_is_removed_and_negotiated_budget_is_recorded(case):
+    d, say, _ = case
+
+    first = say('Смотри, товарищеский проспект, дом 9')
+
+    assert 'Проспект Товарищеский' in first
+    assert 'Проспект Смотри' not in first
+    second = say('Слишком дорого, можем за 10 рублей договориться')
+    assert 'бюджет' in second.lower()
+    assert d.consultation.quotes is not None
+
+
+def test_incomplete_unknown_address_still_asks_for_missing_slot(case, monkeypatch):
+    d, say, _ = case
+
+    async def unresolved(_phrase):
+        return UnresolvedAddress(status='not_found')
+
+    monkeypatch.setattr(d.consultation, '_resolve', unresolved)
+    answer = say('Учебная улица')
+
+    assert 'Какой номер дома' in answer
+    assert d.proposal is None

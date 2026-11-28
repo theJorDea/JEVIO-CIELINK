@@ -237,7 +237,7 @@ class _VoiceBackend:
         message = {"type": event_type, "offset_ms": self.offset_ms(), **fields}
         self._socket.send(json.dumps(message, ensure_ascii=False))
 
-    def final(self, text: str) -> tuple[str, str]:
+    def final(self, text: str) -> tuple[str, str, str]:
         started = self.offset_ms()
         print(f'[Запрос /ws/voice] {text}')
         self.send("final", text=text)
@@ -258,7 +258,7 @@ class _VoiceBackend:
                 if route := message.get('route') or route:
                     print(f'[route] {route}')
                 print(f'[Ответ сервера] {self.offset_ms() - started} мс')
-                return message["reply_id"], message["text"]
+                return message["reply_id"], message["text"], message.get("action", "continue")
             if message.get("type") == "error":
                 raise RuntimeError(message.get("message", "voice backend error"))
 
@@ -409,6 +409,7 @@ def _run_live_conversation(
         backend = _VoiceBackend(voice_url) if voice_url else None
         capture = None
     active_reply_id: str | None = None
+    hangup_after_reply = False
     history: list[dict[str, str]] = []
     consultation = None
     if not backend:
@@ -587,6 +588,10 @@ def _run_live_conversation(
                         backend.send(f"playback_{event}", reply_id=active_reply_id)
                         if event in ("ended", "interrupted"):
                             active_reply_id = None
+                    if event == "interrupted":
+                        hangup_after_reply = False
+                    if event == "ended" and hangup_after_reply:
+                        return
                 is_speech = float(np.sqrt(np.mean(np.square(frame)))) >= current_threshold
 
                 if not active:
@@ -599,6 +604,7 @@ def _run_live_conversation(
                         continue
                     if playing:
                         playback.interrupt()
+                        hangup_after_reply = False
                         print("\nInterrupted.")
                     active = True
                     first_speech_at = captured_at - (len(onset_frames) - 1) * frame_ms / 1000
@@ -652,8 +658,15 @@ def _run_live_conversation(
                 print(f'[Конец реплики] порог {pause_ms} мс, пауза {silence_frames * frame_ms} мс, '
                       f'завершение ASR {round((time.monotonic() - asr_started) * 1000)} мс')
                 if backend:
-                    active_reply_id, reply = backend.final(transcript)
+                    backend_result = backend.final(transcript)
+                    if len(backend_result) == 2:
+                        active_reply_id, reply = backend_result
+                        action = "continue"
+                    else:
+                        active_reply_id, reply, action = backend_result
+                    hangup_after_reply = action == "hangup"
                 else:
+                    hangup_after_reply = False
                     reply = transcript
                     llm_answered = False
                     if consultation:
@@ -722,7 +735,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--tts-style",
-        help="OmniVoice style instruction, for example 'calm, warm, slightly expressive',",
+        help="OmniVoice tags, for example 'male, russian accent, moderate pitch',",
     )
     parser.add_argument(
         "--live", action="store_true", help="listen continuously and detect pauses"

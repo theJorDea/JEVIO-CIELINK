@@ -218,7 +218,7 @@ def test_backend_reports_only_supplied_route(capsys, route_source):
     backend = echo._VoiceBackend.__new__(echo._VoiceBackend)
     backend._socket = SimpleNamespace(recv=lambda: echo.json.dumps(next(messages)), send=lambda _: None)
     backend._started_at = echo.time.monotonic()
-    assert backend.final('Вопрос') == ('id', 'Ответ')
+    assert backend.final('Вопрос') == ('id', 'Ответ', 'continue')
     assert [s for s in capsys.readouterr().out.splitlines() if '[route]' in s] == (
         ['[route] equipment'] if route_source else []
     )

@@ -17,6 +17,22 @@ export type Analysis = {
   summary?: string;
   findings?: { offset_ms: number; label: string; detail: string }[];
 };
+export type WorkflowTask = {
+  id: string;
+  kind: string;
+  priority: string;
+  status: string;
+  title: string;
+  detail: string;
+  action: string;
+  source_event?: { type: string; offset_ms?: number; text?: string };
+};
+export type Workflow = {
+  status: string;
+  open: number;
+  priority?: string | null;
+  tasks: WorkflowTask[];
+};
 export type SessionDetail = Summary & {
   events?: EvidenceEvent[] | null;
   tracks?: Track[] | null;
@@ -30,6 +46,7 @@ export type SessionDetail = Summary & {
   error?: unknown;
   analysis_error?: unknown;
   analysis?: Analysis | null;
+  workflow?: Workflow | null;
 };
 const record = (x: unknown): x is Record<string, unknown> =>
   x !== null && typeof x === 'object' && !Array.isArray(x);
@@ -74,6 +91,28 @@ export function sessionDetail(x: unknown): SessionDetail {
               typeof f.label === 'string' &&
               typeof f.detail === 'string',
           ))))
+  )
+    throw invalid();
+  const w = fields.workflow;
+  if (
+    w != null &&
+    (!record(w) ||
+      typeof w.status !== 'string' ||
+      typeof w.open !== 'number' ||
+      !Number.isSafeInteger(w.open) ||
+      w.open < 0 ||
+      (w.priority != null && typeof w.priority !== 'string') ||
+      !Array.isArray(w.tasks) ||
+      !w.tasks.every(
+        (task) =>
+          record(task) &&
+          ['id', 'kind', 'priority', 'status', 'title', 'detail', 'action'].every((k) => typeof task[k] === 'string') &&
+          (task.source_event == null ||
+            (record(task.source_event) &&
+              typeof task.source_event.type === 'string' &&
+              (task.source_event.offset_ms == null || nonnegative(task.source_event.offset_ms)) &&
+              (task.source_event.text == null || typeof task.source_event.text === 'string'))),
+      ))
   )
     throw invalid();
   for (const [list, field] of [

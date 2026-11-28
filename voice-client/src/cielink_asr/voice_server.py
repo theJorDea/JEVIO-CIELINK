@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from .addresses import AddressCatalog, AddressCatalogError
@@ -13,6 +15,47 @@ from .consultation import Consultation
 from .env import load_project_env
 from .llm import CONNECTION_ASSISTANT_SYSTEM_PROMPT, ChatClient, LLMError
 from .tariffs import TariffCatalog, TariffCatalogError
+
+
+@dataclass(frozen=True)
+class VoiceDecision:
+    text: str
+    action: str = "continue"
+
+
+_FAREWELL = re.compile(
+    r"^(?:до свидания|до встречи|всего доброго|пока|спасибо\s*,?\s*пока|"
+    r"мне пора|я\s+(?:пош[её]л|пошла)|заканчиваем|всё\s*,?\s*спасибо)[.!\s]*$",
+    re.IGNORECASE,
+)
+
+
+def _decision_from_model(raw: str) -> VoiceDecision:
+    """Extract the action envelope even when a model wraps it in prose or Markdown."""
+    candidate = raw.strip()
+    values: list[str] = [candidate]
+    values.extend(match.group(1).strip() for match in re.finditer(
+        r"```(?:json)?\s*(\{.*?\})\s*```", candidate, flags=re.IGNORECASE | re.DOTALL
+    ))
+    opening = candidate.find("{")
+    if opening >= 0:
+        values.append(candidate[opening:])
+    value = None
+    for item in values:
+        try:
+            parsed, _ = json.JSONDecoder().raw_decode(item)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(parsed, dict):
+            value = parsed
+            break
+    if not isinstance(value, dict) or not isinstance(value.get("reply"), str):
+        return VoiceDecision(raw.strip())
+    action = value.get("action", "continue")
+    if action not in {"continue", "hangup"}:
+        action = "continue"
+    text = value["reply"].strip()
+    return VoiceDecision(text or raw.strip(), action)
 
 
 class VoiceSession:
@@ -26,32 +69,41 @@ class VoiceSession:
         self.llm = llm
         self.history: list[dict[str, str]] = []
 
-    def reply(self, transcript: str) -> str:
+    def reply_decision(self, transcript: str) -> VoiceDecision:
+        if _FAREWELL.fullmatch(transcript.strip()):
+            return VoiceDecision("До свидания!", "hangup")
         turn = self.consultation.process(transcript)
         if turn.reply:
-            answer = turn.reply
+            decision = VoiceDecision(turn.reply)
         elif self.llm:
             try:
-                answer = self.llm.respond(
+                raw = self.llm.respond(
                     transcript,
                     system_prompt=(
                         CONNECTION_ASSISTANT_SYSTEM_PROMPT
                         + " Текущее состояние: "
                         + self.consultation.context_text()
                         + " Не повторяй уже найденный адрес без необходимости. "
-                        + "Не выдумывай цены и покрытие."
+                        + "Не выдумывай цены и покрытие. "
+                        + 'Верни JSON вида {"reply":"короткий ответ","action":"continue"}. '
+                        + 'Если клиент явно завершает разговор, используй action "hangup". '
+                        + "Доступны только действия continue и hangup."
                     ),
                     history=self.history,
                 )
+                decision = _decision_from_model(raw)
             except LLMError:
-                answer = "Не удалось получить ответ сейчас. Повторите, пожалуйста, ещё раз."
+                decision = VoiceDecision("Не удалось получить ответ сейчас. Повторите, пожалуйста, ещё раз.")
         else:
-            answer = transcript
+            decision = VoiceDecision(transcript)
         self.history.extend(
-            [{"role": "user", "content": transcript}, {"role": "assistant", "content": answer}]
+            [{"role": "user", "content": transcript}, {"role": "assistant", "content": decision.text}]
         )
         del self.history[:-12]
-        return answer
+        return decision
+
+    def reply(self, transcript: str) -> str:
+        return self.reply_decision(transcript).text
 
 
 async def _handle(
@@ -86,13 +138,14 @@ async def _handle(
             transcript = event['text'].strip()
             if not transcript:
                 continue
-            answer = await asyncio.to_thread(session.reply, transcript)
+            decision = await asyncio.to_thread(session.reply_decision, transcript)
             await websocket.send(
                 json.dumps(
                     {
                         "type": "reply",
                         "reply_id": uuid.uuid4().hex,
-                        "text": answer,
+                        "text": decision.text,
+                        "action": decision.action,
                     },
                     ensure_ascii=False,
                 )
