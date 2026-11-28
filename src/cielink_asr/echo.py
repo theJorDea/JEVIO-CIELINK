@@ -8,6 +8,7 @@ import queue
 import re
 import sys
 import time
+from collections import deque
 from decimal import Decimal
 from threading import Event, Lock
 from typing import Any
@@ -105,7 +106,10 @@ class _InterruptiblePlayback:
                 self.events.put_nowait(("interrupted", None))
 
     def render(self, outdata: Any, frames: int) -> None:
-        with self._lock:
+        if not self._lock.acquire(blocking=False):
+            outdata[:, 0] = 0
+            return
+        try:
             written = 0
             while written < frames:
                 if not len(self._pending):
@@ -129,17 +133,38 @@ class _InterruptiblePlayback:
                         self.speaking.clear()
                         if self._started_notified:
                             self.events.put_nowait(("ended", None))
+        finally:
+            self._lock.release()
 
 
 class _VoiceBackend:
     """Synchronous client for the training stand's consultation WebSocket."""
 
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str, *, review_rate: int | None = None) -> None:
         from websockets.sync.client import connect
 
-        self._socket = connect(url, open_timeout=10)
+        self.capture = None
+        if review_rate is not None:
+            from socket import create_connection
+            from .review_capture import ReviewCapture, local_target
+            # Supplying our own numeric loopback socket forbids WebSocket redirects.
+            sock = create_connection(local_target(url), timeout=10)
+            try:
+                self._socket = connect(url, sock=sock, open_timeout=10, proxy=None,
+                                       additional_headers={'X-Cielink-Record-Review': '1'})
+            except BaseException:
+                sock.close()
+                raise
+        else:
+            self._socket = connect(url, open_timeout=10)
         self._started_at = time.monotonic()
-        ready = json.loads(self._socket.recv(timeout=10))
+        try:
+            ready = json.loads(self._socket.recv(timeout=10))
+            if review_rate is not None:
+                self.capture = ReviewCapture(url, ready, review_rate)
+        except BaseException:
+            self._socket.close()
+            raise
         self.greeting = ready.get('greeting')
         if ready.get('type') == 'ready':
             print(f"[Сессия] {ready.get('session_id')}")
@@ -244,6 +269,7 @@ def _run_live_conversation(
     silence_ms: int,
     threshold: float,
     voice_url: str | None = None,
+    record_review: bool = False,
 ) -> None:
     import numpy as np
     import sounddevice as sd
@@ -255,7 +281,12 @@ def _run_live_conversation(
     input_frames: queue.Queue[Any] = queue.Queue(maxsize=256)
     dropped_input = Event()
     playback = _InterruptiblePlayback(np)
-    backend = _VoiceBackend(voice_url) if voice_url else None
+    if record_review:
+        backend = _VoiceBackend(voice_url, review_rate=sample_rate)
+        capture = backend.capture
+    else:
+        backend = _VoiceBackend(voice_url) if voice_url else None
+        capture = None
     active_reply_id: str | None = None
     history: list[dict[str, str]] = []
     consultation = None
@@ -277,15 +308,20 @@ def _run_live_conversation(
         except TariffCatalogError as exc:
             print(f"SkyNet tariff catalog unavailable: {exc}", file=sys.stderr)
 
+    audio_warnings = deque(maxlen=1)
+
     def audio_callback(indata, outdata, frames, time_info, status):
+        offset = backend.offset_ms() if capture and capture.offsets is None else 0
         if status:
-            print(f"Audio warning: {status}", file=sys.stderr)
+            audio_warnings.append(status)
         try:
             input_frames.put_nowait((time.monotonic(), indata[:, 0].copy()))
         except queue.Full:
             dropped_input.set()
 
         playback.render(outdata, frames)
+        if capture:
+            capture.append(indata[:, 0], outdata[:, 0], time_info, offset, status)
 
     def synthesize(text: str):
         speech = synthesizer.synthesize(text)
@@ -315,6 +351,8 @@ def _run_live_conversation(
         if backend:
             print(f'[Подготовка звука] {round((time.monotonic() - started) * 1000)} мс')
 
+    if capture:
+        print('Review recording enabled: microphone and rendered output. Press Ctrl+C once to save.')
     print("Live conversation. Speak to interrupt. Press Ctrl+C to quit.")
     try:
         with sd.Stream(
@@ -337,6 +375,8 @@ def _run_live_conversation(
 
             while True:
                 captured_at, frame = input_frames.get()
+                if audio_warnings:
+                    print(f'Audio warning: {audio_warnings.popleft()}', file=sys.stderr)
                 if dropped_input.is_set():
                     dropped_input.clear()
                     while True:
@@ -467,8 +507,14 @@ def _run_live_conversation(
                     print(f"Assistant: {reply}")
                 queue_speech(reply, last_speech_at)
     finally:
-        if backend:
-            backend.close()
+        try:
+            if capture and capture.count:
+                capture.upload()
+                note = f' ({capture.stopped})' if capture.stopped else ''
+                print(f'Review: registered two tracks, {capture.count/sample_rate:.1f} s{note}.')
+        finally:
+            if backend:
+                backend.close()
 
 
 def main() -> int:
@@ -515,7 +561,11 @@ def main() -> int:
         action="store_true",
         help="answer with the CLI LLM instead of the consultation backend",
     )
+    parser.add_argument('--record-review', action='store_true',
+                        help='save microphone and rendered speaker tracks on an opted-in loopback voice backend')
     args = parser.parse_args()
+    if args.record_review and (not args.live or args.standalone):
+        parser.error('--record-review requires --live without --standalone')
     if args.silence_ms <= 0:
         parser.error("--silence-ms must be positive")
     if args.threshold <= 0:
@@ -604,6 +654,7 @@ def main() -> int:
                     silence_ms=args.silence_ms,
                     threshold=args.threshold,
                     voice_url=args.voice_url,
+                    record_review=args.record_review,
                 )
             except (KeyboardInterrupt, EOFError):
                 print()
