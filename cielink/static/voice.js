@@ -37,12 +37,16 @@ function interrupt() {
   controls();
 }
 
-function reply({ reply_id, text, input_offset_ms }) {
+function reply({ reply_id, text, input_offset_ms, action = "continue" }) {
   // A correction may already be on its way while the old server read is finishing.
   if (input_offset_ms !== undefined && input_offset_ms < latestInput) return;
   interrupt();
   el("reply").textContent = text;
-  if (config.tts === "text") { if (reply_id) send("text_displayed", { reply_id }); return; }
+  if (config.tts === "text") {
+    if (reply_id) send("text_displayed", { reply_id });
+    if (action === "hangup") window.setTimeout(() => shutdown("Сеанс завершён агентом."), 0);
+    return;
+  }
   if (!window.speechSynthesis || !window.SpeechSynthesisUtterance) return;
   const utterance = new SpeechSynthesisUtterance(text);
   utterance.lang = "ru-RU";
@@ -59,6 +63,7 @@ function reply({ reply_id, text, input_offset_ms }) {
     const failed = event.type === "error";
     el("ttsStatus").textContent = failed ? `Ошибка озвучивания: ${event.error}.` : "Озвучивание завершено.";
     if (reply_id) send(failed ? "playback_interrupted" : "playback_ended", { reply_id });
+    if (!failed && action === "hangup") window.setTimeout(() => shutdown("Сеанс завершён агентом."), 0);
     controls();
   };
   window.speechSynthesis.speak(utterance);

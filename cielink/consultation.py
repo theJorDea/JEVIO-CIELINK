@@ -23,8 +23,14 @@ _BUDGET = re.compile(
     r'(?:до|не больше|не дороже|максимум)\s+(\d+)\s*(?:₽|рублей|рубля|руб\.?)?'
     r'\s*(после скидки|после акции|в месяц|сегодня|при подключении)?'
 )
+_NEGOTIATED_BUDGET = re.compile(
+    r'\b(?:за|по цене)\s+(\d+)\s*(?:₽|руб\w*|руб\.?)\b', re.IGNORECASE
+)
 _PRICE_QUESTION = re.compile(
-    r'\bсколько\s+(?:я\s+)?(?:буду\s+)?(?:стоит|будет|нужно|надо|платить|внести|обойдётся|обойдется|это|в месяц)\b'
+    r'\bсколько\s+(?:я\s+)?(?:буду|будет)?\s*'
+    r'(?:стоить|стоит|нужно|надо|платить|внести|обойдётся|обойдется)\b'
+    r'|\bсколько\s+(?:будет|это)\s+(?=(?:стоить|в\s+месяц|руб\w*|'
+    r'тариф\w*|цен\w*|подключ\w*|после\s+(?:акци\w*|скидк\w*)))'
     r'|^(?:а\s+)?(?:какая цена|по цене|можно подешевле|есть что-нибудь дешевле)\b'
 )
 _CONNECTION_INTENT = re.compile(r'\b(?:подключить|подключиться|провести)\b')
@@ -59,6 +65,7 @@ class Consultation:
         self.pending_street = None
         self.pending_component = ''
         self.pending_house = None
+        self.unresolved_address = None
         self.connection_requested = False
         self.lookup_trace = {}
         self.unrecognized_turns = 0
@@ -70,9 +77,17 @@ class Consultation:
     def _parse(state: SessionState, text: str):
         phrase = text.strip(' .!?').casefold()
         phrase = re.sub(r'^(?:да|так|ну|здравствуйте|алло)[,.!\s]+', '', phrase)
+        phrase = re.sub(
+            r'^(?:(?:ладно|хорошо|так|смотри|вот|значит|короче)[,.!\s]+)+',
+            '', phrase,
+        )
         phrase = _CONNECTION_REQUEST.sub('', phrase).lstrip(' ,.')
         phrase = re.sub(r'^номер дома\b', 'дом', phrase)
-        phrase = re.sub(r'^(?:по адресу|мой адрес|адрес такой|я живу)\b[ ,.:]*', '', phrase)
+        phrase = re.sub(
+            r'^(?:(?:ладно|хорошо|так)[,\s]+)*(?:(?:по адресу|мой адрес|адрес такой)\b|'
+            r'(?:я\s+)?(?:живу|нахожусь)\b)\s*(?:на\s+)?[ ,.:]*',
+            '', phrase,
+        )
         # Preserve a spoken component correction before splitting comma-separated clauses.
         phrase = re.sub(r'\bой[ ,.]+нет[ ,.]+(?=(?:корпус|строение|литера|дробь)\b)', 'точнее ', phrase)
         # Keep domain values separate from speech revisions; never erase budget on an address correction.
@@ -92,12 +107,24 @@ class Consultation:
                     setattr(state, field, value)
                     state.revisions[field] = state.revisions.get(field, 0) + 1
                 has_budget = True
+            elif (negotiated := _NEGOTIATED_BUDGET.search(part)) and re.search(
+                    r'\b(?:дорого|договор(?:иться|имся)?|дешевле|можем)\b', part):
+                value = Decimal(negotiated[1])
+                if state.monthly_budget != value:
+                    state.monthly_budget = value
+                    state.revisions['monthly_budget'] = state.revisions.get('monthly_budget', 0) + 1
+                has_budget = True
             elif re.match(r'^(?:мой\s+)?бюджет\b', part):
                 missing_budget = ('при подключении' if re.search(r'сегодня|при подключении', part) else 'в месяц')
             elif part in ('нет', 'ой', 'стоп'):
                 continue
             elif part:
                 address_parts.append(part)
+        if has_budget:
+            address_parts = [
+                part for part in address_parts
+                if not re.search(r'\b(?:дорого|договор(?:иться|имся)?|дешевле|можем)\b', part)
+            ]
         return ' '.join(address_parts), has_budget, missing_budget
 
     def _address_query(self, phrase):
@@ -232,6 +259,7 @@ class Consultation:
         missing_budget = missing_budget or self.awaiting_budget
         prepared, self.prepared = self.prepared, None
         self.proposed_action = None  # Only an actual invitation on this turn is confirmable.
+        self.unresolved_address = None
         self.lookup_trace = {}
         if phrase in {'как дела', 'как у тебя дела', 'как у вас дела'}:
             return 'Всё хорошо, спасибо! Чем могу помочь с интернетом?'
@@ -392,6 +420,11 @@ class Consultation:
                     self.pending_component = component[0] if component else ''
                     heard = f'{street}, {self.pending_component}' if self.pending_component else street
                     return f'Я услышал: {heard}. Какой номер дома?'
+                if street and house is not None:
+                    self.unresolved_address = query
+                    self.proposed_action = 'coverage_request'
+                    return (f'Не нашёл точный адрес «{query}» в каталоге. '
+                            'Отправить его специалисту на ручную проверку?')
                 return ('Не удалось найти этот дом. Уточните номер дома и корпус, пожалуйста.' if street
                         else 'Не удалось найти адрес. Можете повторить название улицы по буквам или назвать её целиком?')
             state.address = result.address

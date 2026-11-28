@@ -176,6 +176,7 @@ class Consultation:
 
     def process(self, text: str) -> ConsultationTurn:
         """Apply one transcript and return a deterministic business outcome."""
+        new_connection_request = ConnectionIntake.is_new_connection_request(text)
         self.handle_text(text)
         matches = (
             self.address_mentions(text) if self.connection_requested else ()
@@ -188,7 +189,14 @@ class Consultation:
                 matches,
                 self.address_changed_this_turn,
             )
-        if self.intake.question_if_missing() and self.connection_requested:
+        # Ask for the mandatory object type when a new connection or an address
+        # lookup starts. Once the slot is known to be missing, ordinary follow-up
+        # speech should remain available to the LLM instead of repeating this prompt.
+        if (
+            self.intake.question_if_missing()
+            and self.connection_requested
+            and (new_connection_request or bool(matches) or self.address_search_attempted)
+        ):
             return ConsultationTurn(
                 TurnKind.ASK_OBJECT_TYPE,
                 self.intake.question_if_missing() or "",
@@ -224,8 +232,10 @@ class Consultation:
                 "уточните адрес у специалиста SkyNet.",
                 matches,
             )
-        return ConsultationTurn(
-            TurnKind.ASK_ADDRESS,
-            "Назовите улицу, номер дома и корпус, если он есть.",
-            matches,
-        )
+        if self.intake.object_type is not None or new_connection_request:
+            return ConsultationTurn(
+                TurnKind.ASK_ADDRESS,
+                "Назовите улицу, номер дома и корпус, если он есть.",
+                matches,
+            )
+        return ConsultationTurn(TurnKind.GENERAL, "", matches)

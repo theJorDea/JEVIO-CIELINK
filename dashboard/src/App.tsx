@@ -1,7 +1,8 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { Activity, ArrowDownUp, ArrowUpRight, AudioLines, ChevronDown, Clock3, Headphones, Layers, ListMusic, MicOff, Phone, RefreshCw, Search } from 'lucide-react';
 import { Waveform } from './Waveform';
 import { CallTimeline } from './CallTimeline';
+import { WorkflowPanel } from './WorkflowPanel';
 import { offerFacts } from './offerFacts';
 import { sessionDetail, sessionList, useResource } from './sessions';
 import type { Summary, SessionDetail } from './sessions';
@@ -83,6 +84,10 @@ function Facts({ s }: { s: SessionDetail }) {
 }
 
 function RecordView({ summary, refresh }: { summary: Summary; refresh: number }) {
+  const jumpRef = useRef<((offset: number) => void) | null>(null);
+  const registerJump = useCallback((jump: (offset: number) => void) => {
+    jumpRef.current = jump;
+  }, []);
   const parse = useCallback(
     (x: unknown) => {
       const detail = sessionDetail(x);
@@ -98,7 +103,7 @@ function RecordView({ summary, refresh }: { summary: Summary; refresh: number })
       {!data && !error && <p role="status">Загружаем материалы звонка…</p>}
       {data && (
         <>
-          <CallTimeline session={data} analysis={data.analysis ?? undefined} />
+          <CallTimeline session={data} analysis={data.analysis ?? undefined} onJumpReady={registerJump} />
           <div className="record-meta">
             <span>{localize(data.status)}</span>
             {data.analysis_status && <small>Проверка по правилам: {localize(data.analysis_status)}</small>}
@@ -113,6 +118,7 @@ function RecordView({ summary, refresh }: { summary: Summary; refresh: number })
               ),
           )}
           <Facts s={data} />
+          <WorkflowPanel session={data} onJump={(offset) => jumpRef.current?.(offset)} />
           <section className="analysis-summary">
             <div>
               <h3>ИИ-анализ разговора</h3>

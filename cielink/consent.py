@@ -99,7 +99,7 @@ class ConfirmedDialogue:
             prompt = await self.consultation.respond(state, text)
             kind = self.consultation.proposed_action
             if not state.address:
-                if kind == 'handoff':
+                if kind == 'handoff' or (kind == 'coverage_request' and self.consultation.unresolved_address):
                     return self._propose(state, kind, prompt, question=text)
                 return prompt
             status = self.consultation.coverage_status
@@ -115,6 +115,7 @@ class ConfirmedDialogue:
     def _propose(self, state, kind, prompt, *, question=None):
         self.proposal = Proposal(kind, uuid4().hex, {
             'address': state.address.model_dump(mode='json') if state.address else None,
+            'address_text': self.consultation.unresolved_address if not state.address else None,
             'offer': state.active_offer.model_dump(mode='json') if state.active_offer and kind == 'order' else None,
             'budget_today': str(state.budget_today) if state.budget_today is not None else None,
             'monthly_budget': str(state.monthly_budget) if state.monthly_budget is not None else None,

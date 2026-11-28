@@ -44,3 +44,15 @@ def test_browser_from_other_site_cannot_open_local_session():
 def test_browser_stand_is_served(path):
     with TestClient(create_app()) as client:
         assert client.get(path).status_code == 200
+
+
+def test_farewell_returns_hangup_action_and_finishes_session(monkeypatch):
+    monkeypatch.setenv('CIELINK_STT', 'text')
+    with TestClient(create_app()).websocket_connect('/ws/voice') as ws:
+        assert ws.receive_json()['type'] == 'ready'
+        ws.send_json({'type': 'final', 'text': 'Пока', 'offset_ms': 1})
+        assert ws.receive_json()['event']['type'] == 'final'
+        assert ws.receive_json()['event']['type'] == 'reply_generated'
+        reply = ws.receive_json()
+        assert reply['text'] == 'До свидания!'
+        assert reply['action'] == 'hangup'

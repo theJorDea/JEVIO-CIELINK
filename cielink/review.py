@@ -18,7 +18,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 
-from . import call_analysis
+from . import call_analysis, workflow
 
 
 _SCHEMA = '''
@@ -239,6 +239,8 @@ class ReviewStore:
             result['duration_ms'] = result['events'][-1]['offset_ms'] if result['events'] else None
             result['tracks'] = []
             self._journal(c, [result], detail=True)
+            result['workflow'] = workflow.build_workflow(
+                result, result['events'], result['findings'], result['analysis'])
             return result
 
     @staticmethod

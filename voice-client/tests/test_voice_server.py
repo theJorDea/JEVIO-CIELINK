@@ -4,7 +4,7 @@ import json
 from cielink_asr.addresses import AddressCatalog
 from cielink_asr.llm import LLMError
 from cielink_asr.tariffs import Tariff, TariffCatalog
-from cielink_asr.voice_server import VoiceSession, _handle
+from cielink_asr.voice_server import VoiceSession, VoiceDecision, _decision_from_model, _handle
 
 
 def sample_catalog():
@@ -32,6 +32,50 @@ def test_voice_session_asks_slots_then_reads_catalog_status():
 
     assert "подключённый" in answer
     assert "справочный статус" in answer
+
+
+def test_explicit_farewell_returns_hangup_action():
+    session = VoiceSession(AddressCatalog.from_json(sample_catalog()))
+
+    decision = session.reply_decision("Спасибо, пока!")
+
+    assert decision == VoiceDecision("До свидания!", "hangup")
+
+
+def test_model_can_select_only_registered_hangup_action():
+    assert _decision_from_model('{"reply":"До свидания!","action":"hangup"}') == VoiceDecision(
+        "До свидания!", "hangup"
+    )
+    assert _decision_from_model('{"reply":"Ответ","action":"delete_everything"}') == VoiceDecision(
+        "Ответ", "continue"
+    )
+    assert _decision_from_model("Обычный ответ") == VoiceDecision("Обычный ответ")
+
+
+def test_model_json_fence_is_extracted_from_extra_prose():
+    raw = (
+        'Здравствуйте! Вот ответ.\n\n'
+        '```json\n{"reply":"Короткий ответ.","action":"continue"}\n```'
+    )
+
+    assert _decision_from_model(raw) == VoiceDecision("Короткий ответ.", "continue")
+
+
+def test_missing_object_type_does_not_repeat_prompt_on_unrelated_follow_up():
+    class RecordingLLM:
+        def __init__(self):
+            self.prompts = []
+
+        def respond(self, text, **kwargs):
+            self.prompts.append(text)
+            return '{"reply":"Расскажите, что именно хотите подключить.","action":"continue"}'
+
+    llm = RecordingLLM()
+    session = VoiceSession(AddressCatalog.from_json(sample_catalog()), llm)
+
+    assert "квартиру" in session.reply("Хочу подключить интернет")
+    assert session.reply("Ну и кто вы вообще?") == "Расскажите, что именно хотите подключить."
+    assert llm.prompts == ["Ну и кто вы вообще?"]
 
 
 def test_voice_session_includes_tariffs_after_address_lookup():
@@ -80,6 +124,31 @@ def test_websocket_handler_sends_ready_and_reply_events():
     assert [event["type"] for event in websocket.sent[1:]] == ["error", "error", "reply", "reply"]
     assert "квартиру" in websocket.sent[3]["text"]
     assert "улицу" in websocket.sent[4]["text"]
+
+
+def test_websocket_marks_farewell_reply_for_hangup():
+    class FakeWebSocket:
+        def __init__(self):
+            self.sent = []
+            self.incoming = iter([json.dumps({"type": "final", "text": "Пока"})])
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self.incoming)
+            except StopIteration:
+                raise StopAsyncIteration
+
+        async def send(self, message):
+            self.sent.append(json.loads(message))
+
+    websocket = FakeWebSocket()
+    asyncio.run(_handle(websocket, AddressCatalog.from_json(sample_catalog()), None))
+
+    assert websocket.sent[-1]["text"] == "До свидания!"
+    assert websocket.sent[-1]["action"] == "hangup"
 
 
 def test_voice_session_keeps_support_outside_new_connection_flow():

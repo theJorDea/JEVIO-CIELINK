@@ -107,3 +107,31 @@ def test_model_suggestion_does_not_create_a_confirmable_proposal(session, monkey
     assert 'беру второй' in say('Давайте скорее второй', 'local:equipment')
     classifier.assert_awaited_once()
     assert 'не создаю' in say('Да, передайте специалисту', 'local:crm')
+
+
+def test_unstructured_voice_turn_uses_conversation_llm(monkeypatch, tmp_path):
+    class ConversationModel:
+        def respond(self, text, *, context, history):
+            assert text == 'Кто такие, блять?'
+            return 'Я голосовой помощник SkyNet. Чем могу помочь?'
+
+    from cielink import voice
+    monkeypatch.setattr(voice.VoiceLLM, 'from_env', classmethod(lambda cls: ConversationModel()))
+    monkeypatch.chdir(tmp_path)
+    with TestClient(create_app()).websocket_connect('/ws/voice') as ws:
+        assert ws.receive_json()['type'] == 'ready'
+        ws.send_json({'type': 'final', 'text': 'Кто такие, блять?', 'offset_ms': 1})
+        assert ws.receive_json()['event']['type'] == 'final'
+        event = ws.receive_json()['event']
+        reply = ws.receive_json()
+        assert event['route'] == 'llm:conversation'
+        assert reply['text'] == 'Я голосовой помощник SkyNet. Чем могу помочь?'
+
+
+def test_out_of_scope_region_is_answered_by_local_rules(session):
+    say, model = session
+
+    answer = say('В Москве.', 'local:scope')
+
+    assert 'Санкт-Петербурге' in answer and 'Ленинградской области' in answer
+    model.assert_not_awaited()
