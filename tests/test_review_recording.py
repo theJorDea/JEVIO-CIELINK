@@ -50,6 +50,39 @@ def test_capture_active_only(app):
         assert client.post(url + '/user', headers=headers, content=pcm).status_code == 403
 
 
+@pytest.mark.parametrize('app', [api.app, gemini_trial.app])
+def test_long_recording_pair_is_registered_atomically(app, tmp_path):
+    with local(app) as client, client.websocket_connect(
+        WS, headers={**OPT_IN, 'X-Cielink-TTS': 'silero'}
+    ) as ws:
+        ready = ws.receive_json()
+        sid = ready['session_id']
+        url = '/api/review-recording/' + sid
+        frames = 8_000 * 121
+        caller = b'\x01\x80' * frames
+        agent = b'\xff\x7f' * frames
+        headers = {
+            'Authorization': 'Bearer ' + ready['review_recording_token'],
+            'X-Sample-Rate': '8000', 'X-Sample-Count': str(frames),
+            'X-User-Start-Ms': '7', 'X-Assistant-Start-Ms': '25',
+            'X-Recording-Status': 'complete',
+        }
+        assert client.post(url, headers=headers, content=caller).status_code == 400
+        assert client.get('/api/sessions/' + sid).json()['tracks'] == []
+        assert not list((tmp_path / 'wav').iterdir())
+        assert client.post(url, headers=headers, content=caller + agent).status_code == 204
+        assert client.post(url, headers=headers, content=caller + agent).status_code == 409
+        detail = client.get('/api/sessions/' + sid).json()
+        assert detail['recording_status'] == 'complete'
+        assert detail['tts_engine'] == 'silero'
+        assert detail['duration_ms'] == 121025
+        assert [t['start_ms'] for t in detail['tracks']] == [7, 25]
+        for track, expected in zip(detail['tracks'], (caller, agent), strict=True):
+            with wave.open(io.BytesIO(client.get(track['url']).content)) as wav:
+                assert wav.getnframes() == frames
+                assert wav.readframes(frames) == expected
+
+
 @pytest.mark.parametrize('peer,host,headers,enabled', [
     ('127.0.0.1', 'localhost', {}, '1'),
     ('127.0.0.1', 'localhost', OPT_IN, 'true'),

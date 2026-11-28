@@ -56,6 +56,7 @@ class Playback(Contract):
     type: Literal['playback_started', 'playback_ended', 'playback_interrupted', 'text_displayed']
     reply_id: str
     offset_ms: NonNegativeInt
+    latency_ms: Annotated[int, Field(strict=True, ge=0, le=120_000)] | None = None
 
 
 INPUT = TypeAdapter(Annotated[Playback | PartialInput | FinalInput, Field(discriminator='type')])
@@ -269,8 +270,10 @@ async def voice_socket(ws: WebSocket):
                     if not started:
                         active_reply = None
                     await record(inp.type, inp.offset_ms, spoken_text if inp.type in ('playback_ended', 'text_displayed') else None)
+                    if inp.type == 'playback_started' and inp.latency_ms is not None:
+                        await record('turn_latency', inp.offset_ms, str(inp.latency_ms))
                     seq += 1
-                    await ws.send_json({'type': 'event', 'event': {**inp.model_dump(), 'session_id': sid, 'sequence': seq}})
+                    await ws.send_json({'type': 'event', 'event': {**inp.model_dump(exclude_none=True), 'session_id': sid, 'sequence': seq}})
                     continue
                 result = handle_input(state, inp)
             except (ValidationError, ValueError):

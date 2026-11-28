@@ -1,3 +1,9 @@
+param(
+    [ValidateSet('silero', 'eleven-v4-turbo')]
+    [string]$TtsEngine = 'silero',
+    [switch]$NoRecording
+)
+
 $ErrorActionPreference = 'Stop'
 
 $root = $PSScriptRoot
@@ -45,16 +51,6 @@ function Test-Port([int]$port) {
     }
 }
 
-function Stop-ExistingService([int]$port, [string]$commandPattern) {
-    $connections = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue)
-    foreach ($connection in $connections) {
-        $process = Get-CimInstance Win32_Process -Filter "ProcessId=$($connection.OwningProcess)"
-        if ($process -and $process.CommandLine -match $commandPattern) {
-            taskkill.exe /PID $connection.OwningProcess /T /F 2>$null | Out-Null
-        }
-    }
-}
-
 function Wait-Port([int]$port, [int]$seconds = 30) {
     $deadline = (Get-Date).AddSeconds($seconds)
     while ((Get-Date) -lt $deadline) {
@@ -65,9 +61,9 @@ function Wait-Port([int]$port, [int]$seconds = 30) {
 }
 
 try {
-    # Do not silently reuse an older CIELINK API or dashboard process.
-    Stop-ExistingService 8001 'cielink\.api:app'
-    Stop-ExistingService 5173 'vite'
+    if ((Test-Port 8001) -or (Test-Port 5173)) {
+        throw 'CIELINK needs ports 8001 and 5173. Close the existing local service before launching.'
+    }
 
     if (-not (Test-Port 11434)) {
         $ollama = Get-Command ollama -ErrorAction SilentlyContinue
@@ -79,23 +75,31 @@ try {
         }
     }
 
-    $apiCommand = ([char]38) + ' "{0}" -m uvicorn cielink.api:app --host 127.0.0.1 --port 8001' -f $python
+    $captureArg = if ($NoRecording) { '' } else { ' --record-review' }
+    $recordingEnabled = if ($NoRecording) { '0' } else { '1' }
+    $apiCommand = '$env:CIELINK_ALLOW_RAW_RECORDINGS = "{0}"; & "{1}" -m uvicorn cielink.api:app --host 127.0.0.1 --port 8001' -f $recordingEnabled, $python
     Start-Terminal 'CIELINK API' $apiCommand
     Wait-Port 8001
 
-    Start-Terminal 'CIELINK Dashboard' 'Set-Location dashboard; npm.cmd run dev'
+    Start-Terminal 'CIELINK Dashboard' 'Set-Location dashboard; npm.cmd run dev -- --port 5173 --strictPort'
     Wait-Port 5173
     Start-Process 'http://127.0.0.1:5173/' | Out-Null
+    $reviewCommand = '$env:CIELINK_CALL_ANALYSIS = "0"; & "{0}" -m cielink.review --watch' -f $python
+    Start-Terminal 'CIELINK Review' $reviewCommand | Out-Null
 
-    $liveCommand = ([char]38) + ' "{0}" --device {1} --live --voice-url ws://127.0.0.1:8001/ws/voice --tts-engine eleven-v4-turbo' -f $echo, $device
-    $liveWindow = Start-Terminal 'CIELINK Live Voice' $liveCommand
-
-    Write-Host ''
-    Write-Host 'CIELINK started.' -ForegroundColor Green
     Write-Host 'Dashboard: http://127.0.0.1:5173/'
-    Write-Host 'Live client is running in a separate PowerShell window.'
-    Write-Host 'Close the live window or press Ctrl+C there to stop all services started by this script.'
-    Wait-Process -Id $liveWindow.Id
+    while ($true) {
+        Write-Host "TTS: $TtsEngine. Local call recording: $(-not $NoRecording)."
+        $liveCommand = '& "{0}" --device {1} --live --voice-url ws://127.0.0.1:8001/ws/voice --tts-engine {2} --no-tts-fallback{3}' -f $echo, $device, $TtsEngine, $captureArg
+        $liveWindow = Start-Terminal 'CIELINK Live Voice' $liveCommand
+        Wait-Process -InputObject $liveWindow -ErrorAction SilentlyContinue
+        do {
+            $next = (Read-Host 'Dashboard stays open. Enter: same voice, S: Silero, E: ElevenLabs, Q: quit').Trim().ToLowerInvariant()
+        } until ($next -in '', 's', 'e', 'q')
+        if ($next -eq 'q') { break }
+        if ($next -eq 's') { $TtsEngine = 'silero' }
+        if ($next -eq 'e') { $TtsEngine = 'eleven-v4-turbo' }
+    }
 } finally {
     Stop-StartedWindows
 }

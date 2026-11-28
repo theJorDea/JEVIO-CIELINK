@@ -2,6 +2,7 @@ import { useCallback, useMemo, useRef, useState } from 'react';
 import { Activity, ArrowDownUp, ArrowUpRight, AudioLines, ChevronDown, Clock3, Headphones, Layers, ListMusic, MicOff, Phone, RefreshCw, Search } from 'lucide-react';
 import { Waveform } from './Waveform';
 import { CallTimeline } from './CallTimeline';
+import { responseLatency } from './callTimelineModel';
 import { WorkflowPanel } from './WorkflowPanel';
 import { offerFacts } from './offerFacts';
 import { sessionDetail, sessionList, useResource } from './sessions';
@@ -97,6 +98,7 @@ function RecordView({ summary, refresh }: { summary: Summary; refresh: number })
     [summary.id],
   );
   const { data, error } = useResource('/api/sessions/' + encodeURIComponent(summary.id), parse, refresh);
+  const latency = useMemo(() => responseLatency(data?.events ?? []), [data]);
   return (
     <section className="record" id={'detail-' + summary.id} aria-label={'Подробности: ' + callTitle(summary)}>
       {error && <Problem text={error} stale={!!data} />}
@@ -106,8 +108,11 @@ function RecordView({ summary, refresh }: { summary: Summary; refresh: number })
           <CallTimeline session={data} analysis={data.analysis ?? undefined} onJumpReady={registerJump} />
           <div className="record-meta">
             <span>{localize(data.status)}</span>
+            {data.tts_engine && <span>Голос: {data.tts_engine === 'eleven-v4-turbo' ? 'ElevenLabs v4 Turbo' : data.tts_engine === 'silero' ? 'Silero' : data.tts_engine}</span>}
+            {latency && <span title="От последнего речевого кадра до начала воспроизведения">Ответ: медиана {latency.median} мс, p95 {latency.p95} мс ({latency.count} замеров)</span>}
             {data.analysis_status && <small>Проверка по правилам: {localize(data.analysis_status)}</small>}
           </div>
+          {data.recording_status === 'partial' && <p className="muted">Запись сохранилась частично.</p>}
           {(['error', 'analysis_error'] as const).map(
             (k) =>
               data[k] != null && (
@@ -257,7 +262,7 @@ export default function App() {
                       >
                         <span className="call-id"><span className={'call-icon' + (s.has_audio ? ' recorded' : '')}>{s.has_audio ? <AudioLines/> : <Phone/>}</span>
                           <span><strong>{callTitle(s)}</strong>
-                            <span className="row-audio">{s.has_audio ? <>{s.peaks?.length ? <Waveform peaks={s.peaks}/> : <Activity size={14}/>} {s.id === 'demo-review-audio-v1' ? 'Демозапись' : 'Аудиозапись'}</> : <><MicOff size={12}/>{s.has_audio === false ? 'Без записи' : 'Запись не указана'}</>}</span>
+                            <span className="row-audio">{s.has_audio ? <>{s.peaks?.length ? <Waveform peaks={s.peaks}/> : <Activity size={14}/>} {s.recording_status === 'partial' ? 'Частичная запись' : s.id === 'demo-review-audio-v1' ? 'Демозапись' : 'Аудиозапись'}</> : <><MicOff size={12}/>{s.has_audio === false ? 'Без записи' : 'Запись не указана'}</>}</span>
                           </span>
                         </span>
                         <span className="date">

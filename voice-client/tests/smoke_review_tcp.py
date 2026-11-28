@@ -54,7 +54,7 @@ def exercise(port):
     import numpy as np
     from cielink_asr.echo import _VoiceBackend
 
-    backend = _VoiceBackend(f'ws://127.0.0.1:{port}/ws/voice', review_rate=16000)
+    backend = _VoiceBackend(f'ws://127.0.0.1:{port}/ws/voice', review_rate=16000, tts_engine='silero')
     try:
         sid = backend.capture.sid
         clock = SimpleNamespace(currentTime=1., inputBufferAdcTime=.995, outputBufferDacTime=1.010)
@@ -74,6 +74,7 @@ def exercise(port):
             raise TimeoutError('Session did not finish on WebSocket close')
         time.sleep(.05)
     assert detail['has_audio'] and detail['id'] == sid
+    assert detail['recording_status'] == 'complete' and detail['tts_engine'] == 'silero'
     assert sorted(t['role'] for t in detail['tracks']) == ['assistant', 'user']
     for track in detail['tracks']:
         start, value = (15, 16384) if track['role'] == 'user' else (30, -8192)
@@ -85,7 +86,7 @@ def exercise(port):
 
 def run(app, root):
     backend = Path(__file__).resolve().parents[2]
-    python = backend / '.venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+    python = os.environ.get('CIELINK_TEST_BACKEND_PYTHON', sys.executable)
     env = {k: os.environ[k] for k in ('SystemRoot', 'PATH', 'TEMP', 'TMP') if k in os.environ}
     env.update(PYTHONPATH=str(backend), PYTHONDONTWRITEBYTECODE='1', CIELINK_MODE='training',
                CIELINK_ALLOW_RAW_RECORDINGS='1', CIELINK_REVIEW_DB=str(root / 'review.db'),

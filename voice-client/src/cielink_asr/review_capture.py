@@ -1,12 +1,19 @@
-"""Bounded RAM-only capture for an explicitly negotiated local review session."""
+"""Two-track disk capture for an explicitly negotiated local review session."""
 import math
 import re
+import wave
+from contextlib import ExitStack
 from http.client import HTTPConnection
 from ipaddress import ip_address
+from pathlib import Path
+from queue import Empty, Full, Queue
+from tempfile import mkdtemp
+from threading import Event, Thread
 from urllib.parse import urlsplit
 
-MAX_SECONDS = 120
-MAX_TRACK_BYTES = 16 * 1024 * 1024
+MAX_SECONDS = 30 * 60
+MAX_TRACK_BYTES = 2 * 96_000 * MAX_SECONDS
+ROLES = ('user', 'assistant')
 
 
 def local_target(url):
@@ -20,8 +27,6 @@ def local_target(url):
 
 class ReviewCapture:
     def __init__(self, url, ready, rate):
-        import numpy as np
-
         self.target = local_target(url)
         self.sid = ready.get('session_id')
         self.token = ready.get('review_recording_token')
@@ -31,11 +36,37 @@ class ReviewCapture:
         if not 8000 <= rate <= 96000:
             raise ValueError('Review recording requires a device rate from 8000 to 96000 Hz')
         self.rate = rate
-        # Allocate before opening the audio device. Callback only copies two bounded slices.
-        self.samples = np.empty((2, min(rate * MAX_SECONDS, MAX_TRACK_BYTES // 2)), dtype='float32')
+        self.limit = min(rate * MAX_SECONDS, MAX_TRACK_BYTES // 2)
         self.count = 0
         self.offsets = None
         self.stopped = None
+        self.directory = Path(mkdtemp(prefix=f'cielink-review-{self.sid}-'))
+        self.paths = tuple(self.directory / f'{role}.wav' for role in ROLES)
+        self._queue = Queue(maxsize=250)
+        self._done = Event()
+        self._error = None
+        self._writer = Thread(target=self._write, daemon=True, name='review-recording')
+        self._writer.start()
+
+    def _write(self):
+        import numpy as np
+
+        try:
+            with ExitStack() as stack:
+                tracks = [stack.enter_context(wave.open(str(path), 'wb')) for path in self.paths]
+                for wav in tracks:
+                    wav.setparams((1, 2, self.rate, 0, 'NONE', 'not compressed'))
+                while not self._done.is_set() or not self._queue.empty():
+                    try:
+                        frames = self._queue.get(timeout=.05)
+                    except Empty:
+                        continue
+                    for wav, frame in zip(tracks, frames, strict=True):
+                        samples = np.rint(np.clip(frame, -1, 1) * 32767).astype('<i2')
+                        wav.writeframesraw(samples.tobytes())
+        except Exception as error:
+            self._error = error
+            self.stopped = 'recording disk error'
 
     def append(self, mic, rendered, clock, offset_ms, status):
         if self.stopped:
@@ -50,29 +81,56 @@ class ReviewCapture:
                     delta = 0
                 return max(0, round(offset_ms + 1000 * delta))
             self.offsets = offset(clock.inputBufferAdcTime), offset(clock.outputBufferDacTime)
-        n = min(len(mic), self.samples.shape[1] - self.count)
-        self.samples[0, self.count:self.count+n] = mic[:n]
-        self.samples[1, self.count:self.count+n] = rendered[:n]
+        n = min(len(mic), self.limit - self.count)
+        if not n:
+            return
+        try:
+            self._queue.put_nowait((mic[:n].copy(), rendered[:n].copy()))
+        except Full:
+            self.stopped = 'recording disk fell behind'
+            return
         self.count += n
-        if self.count == self.samples.shape[1]:
-            self.stopped = 'duration/byte limit'
+        if self.count == self.limit:
+            self.stopped = 'duration limit'
+
+    def finish(self):
+        self._done.set()
+        self._writer.join()
+
+    def discard(self):
+        for path in self.paths:
+            path.unlink(missing_ok=True)
+        self.directory.rmdir()
 
     def upload(self):
-        import numpy as np
-
+        self.finish()
+        if self._error:
+            raise RuntimeError(f'Review recording failed; files kept in {self.directory}') from self._error
         if not self.count:
-            raise RuntimeError('No review audio frames captured')
-        for i, role in enumerate(('user', 'assistant')):
-            frames = self.samples[i, :self.count]
-            # Outside the callback, after the stream has stopped. No proxy, redirects or client files.
-            pcm = np.rint(np.clip(frames, -1, 1) * 32767).astype('<i2')
-            conn = HTTPConnection(*self.target, timeout=15)
-            try:
-                conn.request('POST', f'/api/review-recording/{self.sid}/{role}', body=memoryview(pcm).cast('B'),
-                             headers={'Authorization': 'Bearer ' + self.token, 'Content-Type': 'application/octet-stream',
-                                      'X-Sample-Rate': str(self.rate), 'X-Start-Ms': str(self.offsets[i])})
-                response = conn.getresponse()
-                if not 200 <= response.status < 300:
-                    raise RuntimeError(f'Upload of {role} review track failed (HTTP {response.status})')
-            finally:
-                conn.close()
+            self.discard()
+            return
+
+        def body():
+            for path in self.paths:
+                with wave.open(str(path), 'rb') as wav:
+                    while chunk := wav.readframes(32_768):
+                        yield chunk
+
+        headers = {
+            'Authorization': 'Bearer ' + self.token, 'Content-Type': 'application/octet-stream',
+            'Content-Length': str(4 * self.count), 'X-Sample-Rate': str(self.rate),
+            'X-Sample-Count': str(self.count), 'X-User-Start-Ms': str(self.offsets[0]),
+            'X-Assistant-Start-Ms': str(self.offsets[1]),
+            'X-Recording-Status': 'partial' if self.stopped else 'complete',
+        }
+        conn = HTTPConnection(*self.target, timeout=30)
+        try:
+            conn.request('POST', f'/api/review-recording/{self.sid}', body=body(), headers=headers)
+            response = conn.getresponse()
+            if not 200 <= response.status < 300:
+                raise RuntimeError(f'HTTP {response.status}')
+        except (OSError, RuntimeError) as error:
+            raise RuntimeError(f'Review upload failed; WAV files kept in {self.directory}') from error
+        finally:
+            conn.close()
+        self.discard()

@@ -1,3 +1,4 @@
+import wave
 from types import SimpleNamespace
 
 import numpy as np
@@ -70,8 +71,14 @@ def test_live_callback_records_input_and_render_not_unplayed_greeting_tail(monke
         echo._run_live_conversation(sample_rate=16000, engine=None, synthesizer=tts, llm=None,
                                     system_prompt='', silence_ms=1200, threshold=.01, voice_url=URL, record_review=True)
     assert capture.count == 4 and capture.offsets == (290, 320)
-    np.testing.assert_allclose(capture.samples[0, :4], [.2, .3, .4, .5])
-    np.testing.assert_allclose(capture.samples[1, :4], tts.synthesize('')[:4])
+    capture.finish()
+    try:
+        for path, expected in zip(capture.paths, ([.2, .3, .4, .5], tts.synthesize('')[:4]), strict=True):
+            with wave.open(str(path)) as wav:
+                actual = np.frombuffer(wav.readframes(4), dtype='<i2') / 32767
+                np.testing.assert_allclose(actual, expected, atol=1 / 32767)
+    finally:
+        capture.discard()
     assert calls == ['upload', 'close']
 
 
@@ -83,3 +90,5 @@ def test_truncates_at_bound_and_stops_on_overrun(monkeypatch):
         cap.append(block, block, CLOCK, 0, None)
         cap.append(block, block, CLOCK, 20, status)
         assert cap.stopped and cap.count == expected
+        cap.finish()
+        cap.discard()

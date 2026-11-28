@@ -197,7 +197,7 @@ class _InterruptiblePlayback:
 class _VoiceBackend:
     """Synchronous client for the training stand's consultation WebSocket."""
 
-    def __init__(self, url: str, *, review_rate: int | None = None) -> None:
+    def __init__(self, url: str, *, review_rate: int | None = None, tts_engine: str | None = None) -> None:
         _configure_console()
         from websockets.sync.client import connect
 
@@ -208,8 +208,11 @@ class _VoiceBackend:
             # Supplying our own numeric loopback socket forbids WebSocket redirects.
             sock = create_connection(local_target(url), timeout=10)
             try:
+                headers = {'X-Cielink-Record-Review': '1'}
+                if tts_engine:
+                    headers['X-Cielink-TTS'] = tts_engine
                 self._connection = connect(url, sock=sock, open_timeout=10, proxy=None,
-                                           additional_headers={'X-Cielink-Record-Review': '1'})
+                                           additional_headers=headers)
                 self._socket = self._connection.__enter__()
             except BaseException:
                 sock.close()
@@ -388,6 +391,7 @@ def _run_live_conversation(
     voice_url: str | None = None,
     record_review: bool = False,
     fallback_tts: Any = None,
+    tts_engine: str | None = None,
 ) -> None:
     import numpy as np
     import sounddevice as sd
@@ -403,7 +407,7 @@ def _run_live_conversation(
     streaming_tts = hasattr(synthesizer, "stream")
     barge_in_frames = 4 if streaming_tts else 6
     if record_review:
-        backend = _VoiceBackend(voice_url, review_rate=sample_rate)
+        backend = _VoiceBackend(voice_url, review_rate=sample_rate, **({'tts_engine': tts_engine} if tts_engine else {}))
         capture = backend.capture
     else:
         backend = _VoiceBackend(voice_url) if voice_url else None
@@ -585,7 +589,8 @@ def _run_live_conversation(
                         print(f'[Последний речевой кадр VAD → первый выходной callback с PCM] '
                               f'{latency_ms} мс')
                     if backend and active_reply_id:
-                        backend.send(f"playback_{event}", reply_id=active_reply_id)
+                        fields = {'latency_ms': latency_ms} if event == 'started' and latency_ms is not None else {}
+                        backend.send(f"playback_{event}", reply_id=active_reply_id, **fields)
                         if event in ("ended", "interrupted"):
                             active_reply_id = None
                     if event == "interrupted":
@@ -705,10 +710,11 @@ def _run_live_conversation(
     finally:
         playback.interrupt()
         try:
-            if capture and capture.count:
+            if capture:
                 capture.upload()
-                note = f' ({capture.stopped})' if capture.stopped else ''
-                print(f'Review: registered two tracks, {capture.count/sample_rate:.1f} s{note}.')
+                if capture.count:
+                    note = f' (partial: {capture.stopped})' if capture.stopped else ''
+                    print(f'Review: registered two tracks, {capture.count/sample_rate:.1f} s{note}.')
         finally:
             if backend:
                 backend.close()
@@ -761,6 +767,8 @@ def main() -> int:
     )
     parser.add_argument('--record-review', action='store_true',
                         help='save microphone and rendered speaker tracks on an opted-in loopback voice backend')
+    parser.add_argument('--no-tts-fallback', action='store_true',
+                        help='keep the selected TTS provider for comparable live tests')
     args = parser.parse_args()
     if args.record_review and (not args.live or args.standalone):
         parser.error('--record-review requires --live without --standalone')
@@ -801,7 +809,7 @@ def main() -> int:
             synthesizer = ElevenTurboTTS(speaker=args.speaker)
         except ValueError as exc:
             parser.error(str(exc))
-        if args.live:
+        if args.live and not args.no_tts_fallback:
             try:
                 fallback_tts = SileroTTS.from_cache()
             except Exception as exc:
@@ -827,7 +835,8 @@ def main() -> int:
     elif args.tts_engine == "kokoro":
         synthesizer = KokoroTTS(speaker=args.speaker or "sveta")
     elif args.tts_engine == "silero":
-        synthesizer = SileroTTS(speaker=args.speaker or "baya")
+        speaker = args.speaker or "baya"
+        synthesizer = SileroTTS.from_cache(speaker=speaker) or SileroTTS(speaker=speaker)
     try:
         llm = ChatClient.from_env()
     except ValueError as exc:
@@ -866,6 +875,7 @@ def main() -> int:
                     voice_url=args.voice_url,
                     record_review=args.record_review,
                     fallback_tts=fallback_tts,
+                    tts_engine=args.tts_engine,
                 )
             except (KeyboardInterrupt, EOFError):
                 print()

@@ -1,5 +1,18 @@
 export type TimelineEvent = { type: string; offset_ms?: number | null; text?: string | null };
 export const validTime = (ms: unknown): ms is number => typeof ms === 'number' && Number.isFinite(ms) && ms >= 0;
+export function responseLatency(events: readonly TimelineEvent[]) {
+  const values = events.flatMap(({ type, text }) =>
+    type === 'turn_latency' && text && /^\d{1,6}$/.test(text) && Number(text) <= 120_000 ? [Number(text)] : []
+  ).sort((a, b) => a - b);
+  const count = values.length;
+  if (!count) return null;
+  const middle = Math.floor(count / 2);
+  return {
+    count,
+    median: Math.round(count % 2 ? values[middle] : (values[middle - 1] + values[middle]) / 2),
+    p95: values[Math.ceil(count * .95) - 1],
+  };
+}
 export function timestamp(ms: number) {
   const tenths = Math.floor(ms / 100);
   return `${Math.floor(tenths / 600)}:${String(Math.floor(tenths / 10) % 60).padStart(2, '0')}.${tenths % 10}`;

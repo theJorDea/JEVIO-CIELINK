@@ -11,6 +11,8 @@ export type Summary = {
   status?: string | null;
   outcome?: string | null;
   analysis_status?: string | null;
+  recording_status?: 'complete' | 'partial' | null;
+  tts_engine?: string | null;
 };
 export type Analysis = {
   status: string;
@@ -55,9 +57,10 @@ const summary = (x: unknown): x is Summary =>
   record(x) &&
   typeof x.id === 'string' &&
   x.id.length > 0 &&
-  ['status', 'outcome', 'analysis_status', 'started_at'].every(
+  ['status', 'outcome', 'analysis_status', 'started_at', 'tts_engine'].every(
     (k) => x[k] == null || typeof x[k] === 'string',
   ) &&
+  (x.recording_status == null || x.recording_status === 'complete' || x.recording_status === 'partial') &&
   (x.number == null || (nonnegative(x.number) && Number.isSafeInteger(x.number))) &&
   (x.duration_ms == null || nonnegative(x.duration_ms)) &&
   (x.has_audio == null || typeof x.has_audio === 'boolean') &&

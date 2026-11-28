@@ -107,7 +107,7 @@ class SileroTTS:
         self.sample_rate = sample_rate
 
     @classmethod
-    def from_cache(cls) -> SileroTTS | None:
+    def from_cache(cls, *, speaker: str = "baya", sample_rate: int = 8_000) -> SileroTTS | None:
         import torch
 
         package = Path(torch.hub.get_dir()) / "snakers4_silero-models_master/src/silero/model/v5_ru.pt"
@@ -117,7 +117,7 @@ class SileroTTS:
             warnings.filterwarnings("ignore", message=r"TypedStorage is deprecated.*",
                                     category=UserWarning, module=r"torch\.package\.package_importer")
             model = torch.package.PackageImporter(str(package)).load_pickle("tts_models", "model")
-        return cls(model_loader=lambda: model)
+        return cls(model_loader=lambda: model, speaker=speaker, sample_rate=sample_rate)
 
     def synthesize(self, text: str) -> Any:
         if not text.strip():

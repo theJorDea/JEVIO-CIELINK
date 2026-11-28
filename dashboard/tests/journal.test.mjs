@@ -2,6 +2,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { callTitle, dateParts, duration, selectCalls } from '../src/journal.ts';
 import { sessionList, sessionDetail } from '../src/sessions.ts';
+import { responseLatency } from '../src/callTimelineModel.ts';
+
+test('response latency uses measured playback rather than transcript offsets', () => {
+  const items = [500, 600, 700, 3000].map(n => ({ type: 'turn_latency', text: String(n) }));
+  items.push({ type: 'turn_latency', text: '120001' }, { type: 'reply_generated', text: '1' });
+  assert.deepEqual(responseLatency(items), { count: 4, median: 650, p95: 3000 });
+  assert.equal(responseLatency([]), null);
+});
 
 const calls = [
   { id: 'old', number: 7, started_at: null },

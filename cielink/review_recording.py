@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from ipaddress import ip_address
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from contextlib import ExitStack
 
 from anyio import to_thread
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -16,6 +17,8 @@ from .review import ReviewStore, _raw_enabled, _recording_root
 router = APIRouter()
 MAX_BYTES = 16 * 1024 * 1024
 MAX_SECONDS = 120
+MAX_PAIR_SECONDS = 30 * 60
+VOICE_ENGINES = frozenset(('silero', 'eleven-v4-turbo', 'omnivoice', 'kokoro', 'qwen'))
 
 
 @dataclass
@@ -54,6 +57,9 @@ def ready_fields(ws, sid, store):
         ws.app.state.review_captures = {}
     token = secrets.token_urlsafe(32)
     ws.app.state.review_captures[sid] = _Capture(token, store, ws.scope['server'][1])
+    profile = ws.headers.getlist('x-cielink-tts')
+    if len(profile) == 1 and profile[0] in VOICE_ENGINES:
+        store.set_voice_profile(sid, profile[0])
     return {'review_recording_token': token}
 
 
@@ -84,6 +90,59 @@ def _write_wav(file, rate, pcm):
     with wave.open(file, 'wb') as wav:
         wav.setparams((1, 2, rate, 0, 'NONE', 'not compressed'))
         wav.writeframes(pcm)
+
+
+@router.post('/api/review-recording/{sid}', status_code=204)
+async def record_pair(sid: str, request: Request):
+    capture = _authorize(request, sid)
+    rate = _number(request, 'x-sample-rate', 8000, 96000)
+    frames = _number(request, 'x-sample-count', 1, rate * MAX_PAIR_SECONDS)
+    starts = [
+        _number(request, 'x-user-start-ms', 0, 24 * 3600 * 1000),
+        _number(request, 'x-assistant-start-ms', 0, 24 * 3600 * 1000),
+    ]
+    labels = request.headers.getlist('x-recording-status')
+    if labels not in (['complete'], ['partial']):
+        raise HTTPException(400, 'Invalid recording status')
+    if capture.claimed:
+        raise HTTPException(409, 'Recording already pending or registered')
+    capture.claimed.update(('user', 'assistant'))
+    paths = []
+    registered = False
+    try:
+        root = _recording_root()
+        root.mkdir(parents=True, exist_ok=True)
+        track_bytes = 2 * frames
+        received = 0
+        with ExitStack() as stack:
+            writers = []
+            for _ in starts:
+                file = stack.enter_context(NamedTemporaryFile(dir=root, suffix='.wav', delete=False))
+                paths.append(Path(file.name))
+                wav = stack.enter_context(wave.open(file, 'wb'))
+                wav.setparams((1, 2, rate, frames, 'NONE', 'not compressed'))
+                writers.append(wav)
+            async for chunk in request.stream():
+                if received + len(chunk) > 2 * track_bytes:
+                    raise HTTPException(413, 'PCM pair exceeds declared length')
+                first = max(0, min(len(chunk), track_bytes - received))
+                if first:
+                    await to_thread.run_sync(writers[0].writeframesraw, chunk[:first])
+                if first < len(chunk):
+                    await to_thread.run_sync(writers[1].writeframesraw, chunk[first:])
+                received += len(chunk)
+            if received != 2 * track_bytes:
+                raise HTTPException(400, 'Incomplete PCM pair')
+        # Recheck the capability immediately before the atomic registration.
+        _authorize(request, sid).store.add_recording(
+            sid, zip(('user', 'assistant'), paths, starts, strict=True), labels[0])
+        registered = True
+    finally:
+        if not registered:
+            capture.claimed.clear()
+            for path in paths:
+                path.unlink(missing_ok=True)
+    return Response(status_code=204, headers={'Cache-Control': 'no-store'})
 
 
 @router.post('/api/review-recording/{sid}/{role}', status_code=204)

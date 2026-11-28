@@ -116,6 +116,9 @@ async def voice(ws: WebSocket):
             event = await ws.receive_json(); kind = event.get('type'); offset = event.get('offset_ms',0)
             if kind in ('playback_started','playback_ended','playback_interrupted') and rid and event.get('reply_id') == rid:
                 store.append_event(sid,kind,offset,answer if kind == 'playback_ended' else None)
+                latency = event.get('latency_ms')
+                if kind == 'playback_started' and type(latency) is int and 0 <= latency <= 120_000:
+                    store.append_event(sid, 'turn_latency', offset, str(latency))
                 if asked_stage == funnel.stage and kind in ('playback_ended', 'playback_interrupted'):
                     funnel.delivered = kind == 'playback_ended'
                 if kind == 'playback_interrupted': history.append({'role':'system','content':'Клиент перебил предыдущий ответ. Не считай его услышанным целиком.'})

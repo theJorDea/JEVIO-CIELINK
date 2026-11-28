@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS tracks (
  id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), role TEXT NOT NULL,
  path TEXT NOT NULL, start_ms INTEGER NOT NULL CHECK(start_ms >= 0));
 '''
-_SUMMARY = 'id,status,outcome,analysis_status,number,started_at,phone,connection_type'
+_SUMMARY = 'id,status,outcome,analysis_status,number,started_at,phone,connection_type,recording_status,tts_engine'
 _PEAK_BINS = 48
 
 
@@ -95,7 +95,8 @@ class ReviewStore:
         with self._connect() as conn:
             conn.executescript(_SCHEMA + call_analysis.SCHEMA)
             columns = {'sessions': {'address': 'TEXT', 'number': 'INTEGER', 'started_at': 'TEXT',
-                                    'phone': 'TEXT', 'connection_type': 'TEXT'},
+                                    'phone': 'TEXT', 'connection_type': 'TEXT', 'recording_status': 'TEXT',
+                                    'tts_engine': 'TEXT'},
                        'tracks': {'duration_ms': 'INTEGER', 'preview_key': 'TEXT', 'preview': 'TEXT'}}
             def existing(table):
                 return {r['name'] for r in conn.execute(f'PRAGMA table_info({table})')}
@@ -153,6 +154,23 @@ class ReviewStore:
         with self._active(session_id) as c:
             c.execute('INSERT INTO tracks(session_id,role,path,start_ms,duration_ms) VALUES (?,?,?,?,?)',
                       (session_id, role, str(full.relative_to(root)), start_ms, duration))
+
+    def set_voice_profile(self, session_id, engine):
+        with self._active(session_id) as c:
+            c.execute('UPDATE sessions SET tts_engine=? WHERE id=?', (engine, session_id))
+
+    def add_recording(self, session_id, tracks, status):
+        root = _recording_root()
+        entries = []
+        for role, path, offset in tracks:
+            full = _wav(root, path)
+            duration, _ = _wave_metadata(full, peaks=False)
+            if duration is None:
+                raise ValueError('Invalid recording')
+            entries.append((session_id, role, str(full.relative_to(root)), offset, duration))
+        with self._active(session_id) as c:
+            c.executemany('INSERT INTO tracks(session_id,role,path,start_ms,duration_ms) VALUES (?,?,?,?,?)', entries)
+            c.execute('UPDATE sessions SET recording_status=? WHERE id=?', (status, session_id))
 
     def finish_session(self, session_id, outcome, *, receipt=None, offer=None, coverage_status=None, address=None, phone=None):
         with self._active(session_id) as c:
