@@ -6,7 +6,14 @@
 
 Запустите локальный бэкенд из корня репозитория через `python -m uvicorn cielink.gemini_trial:app --host 127.0.0.1 --port 8015`. В этом режиме диалог использует локальные правила и учебный каталог.
 
-В окружении клиента задайте `ELEVENLABS_API_KEY` и запустите:
+Клиент и локальный voice-server автоматически подхватывают `.env` из корня репозитория или текущего каталога. Добавьте туда ключ и ID голоса:
+
+```dotenv
+ELEVENLABS_API_KEY=ваш-ключ
+ELEVENLABS_VOICE_ID=21m00Tcm4TlvDq8ikWAM
+```
+
+Затем запустите:
 
 ```powershell
 cielink-echo --live --device cpu --tts-engine eleven-v4-turbo --voice-url ws://127.0.0.1:8015/ws/voice

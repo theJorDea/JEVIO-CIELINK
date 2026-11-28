@@ -34,6 +34,17 @@ _COMPLETE_EQUIPMENT_QUESTION = re.compile(r'^(?:а\s+)?(?:сколько сто�
 _SPOKEN_NUMBER = re.compile(r'(?<!\w)\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?(?!\w)')
 
 
+def _configure_console() -> None:
+    """Keep Russian diagnostics printable in legacy Windows consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def _spoken_numbers(text: str) -> str:
     if not _SPOKEN_NUMBER.search(text):
         return text
@@ -187,6 +198,7 @@ class _VoiceBackend:
     """Synchronous client for the training stand's consultation WebSocket."""
 
     def __init__(self, url: str, *, review_rate: int | None = None) -> None:
+        _configure_console()
         from websockets.sync.client import connect
 
         self.capture = None
@@ -690,6 +702,10 @@ def _run_live_conversation(
 
 
 def main() -> int:
+    _configure_console()
+    from .env import load_project_env
+
+    load_project_env()
     parser = argparse.ArgumentParser(
         description="Speak into the microphone, then hear GigaAM + local TTS output"
     )

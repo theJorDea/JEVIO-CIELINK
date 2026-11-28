@@ -10,6 +10,7 @@ from typing import Any
 
 from .addresses import AddressCatalog, AddressCatalogError
 from .consultation import Consultation
+from .env import load_project_env
 from .llm import CONNECTION_ASSISTANT_SYSTEM_PROMPT, ChatClient, LLMError
 from .tariffs import TariffCatalog, TariffCatalogError
 
@@ -122,6 +123,7 @@ async def _serve(
 
 
 def main() -> int:
+    load_project_env()
     parser = argparse.ArgumentParser(description="Run the local CIELINK voice consultation server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)

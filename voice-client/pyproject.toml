@@ -38,5 +38,8 @@ cielink-voice-server = "cielink_asr.voice_server:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.uv]
+conflicts = [[{ extra = "voice-test" }, { extra = "qwen-tts" }]]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
