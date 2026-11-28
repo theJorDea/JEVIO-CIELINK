@@ -94,12 +94,12 @@ def payment_answer(text):
     return ' '.join([*facts, 'У меня нет доступа к платежам и балансу лицевого счёта. Проверьте их в личном кабинете.'])
 
 
-async def explanation(text):
+async def explanation(text, *, remote=True):
     question = ' '.join(text.casefold().replace('ё', 'е').strip(' .!?').split())
     match = _QUESTION.fullmatch(question)
     if not match:
         return None
-    answer = await gemini.explain(question)
+    answer = await gemini.explain(question) if remote else None
     if _technical_answer(answer):
         return answer, 'gemini:education'
     return _local_facts(match), 'local:education_fallback'

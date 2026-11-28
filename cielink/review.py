@@ -154,10 +154,10 @@ class ReviewStore:
             c.execute('INSERT INTO tracks(session_id,role,path,start_ms,duration_ms) VALUES (?,?,?,?,?)',
                       (session_id, role, str(full.relative_to(root)), start_ms, duration))
 
-    def finish_session(self, session_id, outcome, *, receipt=None, offer=None, coverage_status=None, address=None):
+    def finish_session(self, session_id, outcome, *, receipt=None, offer=None, coverage_status=None, address=None, phone=None):
         with self._active(session_id) as c:
-            c.execute("UPDATE sessions SET status='finished',outcome=?,receipt=?,offer=?,coverage_status=?,address=? WHERE id=?",
-                      (outcome, json.dumps(receipt), json.dumps(offer), coverage_status, address, session_id))
+            c.execute("UPDATE sessions SET status='finished',outcome=?,receipt=?,offer=?,coverage_status=?,address=?,phone=COALESCE(?,phone) WHERE id=?",
+                      (outcome, json.dumps(receipt), json.dumps(offer), coverage_status, address, phone, session_id))
             queued = call_analysis.enqueue(c, session_id)
         if queued:
             call_analysis.recover(self)

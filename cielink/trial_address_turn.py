@@ -59,6 +59,8 @@ class AddressDraft:
             else:
                 street = None
 
+        # Apartments are outside the house-level coverage lookup.
+        detail = re.sub(r'[, ]+квартир[ауы]? (?:[0-9]+[а-я]?|[а-яё -]+)$', '', detail)
         base, marker, suffix = detail.partition('корпус')
         base = base.strip(' ,')
         marked_house = base.startswith('дом ')
