@@ -37,30 +37,20 @@
   min-width: 0;
   max-width: 100%;
 }
-.row-marks, .mark-group {
+.row-marks {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-}
-.row-marks {
   flex-wrap: wrap;
-  gap: 4px 7px;
+  gap: 4px;
   min-width: 0;
 }
-.mark-group {
-  color: var(--ink);
-  font-size: .74rem;
-  font-weight: 600;
-}
-.mark-group i {
+.row-marks i {
+  flex: none;
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--mark);
+  background: var(--marker-color, var(--muted));
 }
-.mark-group[data-kind=positive] { --mark: var(--dot-positive); }
-.mark-group[data-kind=warning] { --mark: var(--dot-warning); }
-.mark-group[data-kind=critical] { --mark: var(--dot-negative); }
 .marks-empty { color: var(--muted); }
 
 .call-row[data-ai-running] {

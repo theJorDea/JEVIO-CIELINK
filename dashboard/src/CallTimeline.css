@@ -6,10 +6,11 @@
 .ct-title h3 svg,.ct-subhead svg {color:var(--accent)}
 .ct-axis {margin:12px 0 14px;padding:8px 15px 7px;background:var(--surface-subtle);border:1px solid var(--line);border-radius:10px}
 .ct-pins {position:relative;z-index:2}
-.ct-pin,.ct-marker-note {--pin:var(--positive);--pin-tint:var(--positive-soft)}
+.ct-pin,.ct-marker-note {--pin:var(--marker-color,var(--muted));--pin-tint:var(--surface-hover)}
+:is(.ct-pin,.ct-marker-note)[data-severity=positive] {--pin-tint:var(--positive-soft)}
 .ct-pin {position:absolute;inset-inline:0;height:34px;pointer-events:none}
-:is(.ct-pin,.ct-marker-note)[data-severity=critical] {--pin:var(--negative);--pin-tint:var(--negative-soft)}
-:is(.ct-pin,.ct-marker-note)[data-severity=warning] {--pin:var(--warning);--pin-tint:var(--warning-soft)}
+:is(.ct-pin,.ct-marker-note)[data-severity=critical] {--pin-tint:var(--negative-soft)}
+:is(.ct-pin,.ct-marker-note)[data-severity=warning] {--pin-tint:var(--warning-soft)}
 .ct-pin:focus-within,.ct-pin:hover {z-index:1}
 .ct-pin button {
   pointer-events:auto;position:absolute;top:0;left:clamp(17px,var(--pin-x),calc(100% - 17px));
@@ -44,8 +45,6 @@
 .ct-selection {position:absolute;inset-block:0;background:color-mix(in srgb, var(--accent) 17%, transparent);border-inline:1px solid var(--accent);pointer-events:none}
 .ct-wavebox input:focus-visible + .ct-cursor,.ct-lane-wave input:focus-visible + .ct-cursor {width:3px;background:var(--ink)}
 .ct-range {display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:.8rem;color:var(--muted)}
-.ct-controls .ct-range button {border-radius:7px;padding:4px 8px;background:var(--surface)}
-.ct-controls .ct-range button:hover {background:var(--surface-hover)}
 .ct-ruler {display:flex;justify-content:space-between;color:var(--muted);font-size:.75rem;margin-top:7px}
 .ct-controls {gap:9px;flex-wrap:wrap}
 .ct-controls button {border:1px solid var(--line);border-radius:50%;display:grid;place-items:center;padding:0}
@@ -107,8 +106,12 @@
   background: var(--surface-subtle);
 }
 .ct-controls .ct-speeds button {
-  flex: 1;
-  min-width: 35px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1 0 auto;
+  white-space: nowrap;
+  min-width: 3em;
   min-height: 32px;
   padding: 0 6px;
   color: var(--muted);

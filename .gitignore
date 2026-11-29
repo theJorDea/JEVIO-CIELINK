@@ -12,6 +12,8 @@ local-data/
 *.egg-info/
 venv/
 *.wav
+!fixtures/jury/goodbye.wav
+.venv-jury/
 !voice-client/src/cielink_asr/audio/eleven_v4_turbo-sarah-wait.wav
 !voice-client/src/cielink_asr/audio/eleven_flash_v2_5-sarah-wait.wav
 *.mp3

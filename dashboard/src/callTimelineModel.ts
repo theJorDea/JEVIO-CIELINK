@@ -80,10 +80,15 @@ export function trackPeaks(clips: readonly {role: string; start: number; buffer:
   return { mix, channels };
 }
 
+export function visibleTimelineMarkers<T extends { offset_ms: number }>(findings: readonly T[], duration: number) {
+  if (duration <= 0) return [];
+  return findings.filter(f => validTime(f.offset_ms) && f.offset_ms <= duration)
+    .sort((a, b) => a.offset_ms - b.offset_ms).slice(0, 5);
+}
+
 export function markerLanes<T extends { offset_ms: number }>(findings: readonly T[], duration: number, width: number) {
   const lastByLane: number[] = [];
-  return [...findings].filter(f => validTime(f.offset_ms) && f.offset_ms <= duration)
-    .sort((a, b) => a.offset_ms - b.offset_ms).slice(0, 5).map(finding => {
+  return visibleTimelineMarkers(findings, duration).map(finding => {
       const x = (finding.offset_ms / Math.max(1, duration)) * width;
       const free = lastByLane.findIndex(last => x - last >= 36);
       const lane = free < 0 ? lastByLane.length : free;

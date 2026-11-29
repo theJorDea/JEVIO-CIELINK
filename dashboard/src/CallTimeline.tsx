@@ -169,6 +169,11 @@ function Review({ session, analysis, analysisPanel, callDetails, onJumpReady, cl
     const element = event.target as HTMLElement;
     if (event.altKey || event.ctrlKey || event.metaKey || element.isContentEditable) return;
     if (element.closest('textarea,select,input:not([type=range])')) return;
+    if (event.key === 'Escape' && selection) {
+      setSelection(null);
+      if (playing) void move(nowPosition(), true);
+      return;
+    }
     const action = element.closest('button:not(.ct-play),summary');
     if (event.key === ' ' && !action && loaded.length) {
       event.preventDefault();
@@ -215,7 +220,8 @@ function Review({ session, analysis, analysisPanel, callDetails, onJumpReady, cl
         gesture.current = null;
         const time = pointerTime(event);
         if (!drag.dragged || time === drag.start) {
-          seek(time, drag.wasPlaying);
+          setSelection(null);
+          void move(time, drag.wasPlaying);
           return;
         }
         const range = { start: Math.min(drag.start, time), end: Math.max(drag.start, time) };
@@ -244,7 +250,7 @@ function Review({ session, analysis, analysisPanel, callDetails, onJumpReady, cl
             const { offset_ms: ms, label, detail, severity = 'neutral' } = finding;
             const id = 'finding-' + session.id + '-' + ms + '-' + lane;
             const style = { '--pin-x': percent(ms), top: lane * 34 } as CSSProperties;
-            return <div className="ct-pin" key={id} style={style} data-severity={severity}>
+            return <div className="ct-pin" key={id} style={style} data-severity={severity} data-offset-ms={ms}>
               <button type="button" aria-label={timestamp(ms) + ' · ' + label} aria-describedby={id}
                 aria-pressed={selectedMarker === ms}
                 onClick={() => {
@@ -278,13 +284,10 @@ function Review({ session, analysis, analysisPanel, callDetails, onJumpReady, cl
               if (speed === rate) return;
               setRate(speed);
               if (playing) void move(nowPosition(), true, solo, selection?.end ?? audioEnd, speed);
-            }}>{speed}×</button>)}
+            }}>{`${speed}×`}</button>)}
         </div>
         {selection && <div className="ct-range">
           <span>{timestamp(selection.start)} — {timestamp(selection.end)}</span>
-          <button type="button" disabled={!loaded.length || selection.start >= audioEnd}
-            onClick={() => void move(selection.start, true, solo, selection.end)}>Прослушать отрезок</button>
-          <button type="button" onClick={() => { halt(); setPlaying(false); setSelection(null); }}>Снять выделение</button>
         </div>}
         <span className="ct-clock"><b>{clock(position)}</b> / {clock(duration)}</span>
       </div>

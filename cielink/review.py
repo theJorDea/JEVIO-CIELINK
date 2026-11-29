@@ -206,12 +206,13 @@ class ReviewStore:
         sessions = {row['id']: row for row in rows}
         if not rows:
             return
-        # Project only codes, never the text of findings, into journal summaries.
+        # Rows need the same timed markers as the player, without loading transcript text.
         query = f"""SELECT s.id, a.status AS ai, a.deadline, {LINKED_RECEIPT_SQL} AS linked,
             (SELECT json_group_array(json_extract(value,'$.code'))
                 FROM json_each(CASE WHEN s.analysis_status='complete' AND json_valid(s.findings)
                                THEN s.findings END) WHERE type='object') AS rules,
-            (SELECT json_group_array(json_extract(value,'$.severity'))
+            (SELECT json_group_array(json_object('severity',coalesce(json_extract(value,'$.severity'),'neutral'),
+                    'offset_ms',CASE WHEN json_type(value,'$.offset_ms')='integer' THEN json_extract(value,'$.offset_ms') END))
                 FROM json_each(CASE WHEN a.status='complete' AND json_valid(a.findings)
                                THEN a.findings END) WHERE type='object') AS coaching,
             (SELECT json_group_array(json_extract(value,'$.status'))
@@ -222,11 +223,16 @@ class ReviewStore:
             row = sessions[item['id']]
             row['receipt_linked'] = bool(item['linked'])
             row['ai_status'] = call_analysis.effective_status(item['ai'], item['deadline'], row['status'])
+            coaching = json.loads(item['coaching'])
+            row['timeline_markers'] = [m for m in coaching if isinstance(m['offset_ms'], int) and m['offset_ms'] >= 0
+                                       and m['severity'] in call_analysis.SEVERITIES]
             counts = dict(positive=0, warning=0, critical=0)
             for source in ('rules', 'coaching', 'fields'):
-                for code in json.loads(item[source]):
+                codes = (m['severity'] for m in coaching) if source == 'coaching' else json.loads(item[source])
+                for code in codes:
                     code = scoped_code(code, item['linked'])
-                    if code in ('price_match', 'receipt_match', 'operation_match', 'match'):
+                    if code in ('price_match', 'receipt_match', 'operation_match', 'match') or (
+                            source == 'coaching' and code == 'positive'):
                         counts['positive'] += 1
                     elif code in ('price_unverified', 'operation_unverified', 'receipt_unverified', 'unverified', 'warning'):
                         counts['warning'] += 1

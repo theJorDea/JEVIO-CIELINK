@@ -397,7 +397,7 @@ class Qwen3TTSTTS:
         except ImportError as exc:
             raise RuntimeError(
                 "Qwen3-TTS dependencies are missing. Install with "
-                "`pip install -e '.[asr,voice-test,qwen-tts]'`."
+                "See the Serena installation in docs/jury-start.md."
             ) from exc
 
         if speed <= 0:
@@ -412,8 +412,11 @@ class Qwen3TTSTTS:
         model_kwargs: dict[str, Any] = {
             "device_map": device,
             "dtype": torch.bfloat16 if device.startswith("cuda") else torch.float32,
+            "attn_implementation": "sdpa",
         }
-        self._model = Qwen3TTSModel.from_pretrained(self.repo_id, **model_kwargs)
+        self._model = Qwen3TTSModel.from_pretrained(
+            os.environ.get("CIELINK_QWEN_MODEL") or self.repo_id, **model_kwargs
+        )
         self.sample_rate = 24_000
 
     def synthesize(self, text: str) -> Any:

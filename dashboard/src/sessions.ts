@@ -12,6 +12,7 @@ export type Summary = {
   outcome?: string | null;
   analysis_status?: string | null;
   ai_status?: string | null;
+  timeline_markers?: TimelineMarker[] | null;
   quality_counts?: { positive: number; warning: number; critical: number } | null;
   recording_status?: 'complete' | 'partial' | null;
   tts_engine?: string | null;
@@ -21,11 +22,13 @@ export type Analysis = {
   summary?: string;
   findings?: AnalysisFinding[];
 };
-export type AnalysisFinding = {
+export type TimelineMarker = {
   offset_ms: number;
+  severity?: 'critical' | 'warning' | 'neutral' | 'positive';
+};
+export type AnalysisFinding = TimelineMarker & {
   label: string;
   detail: string;
-  severity?: 'critical' | 'warning' | 'neutral';
 };
 export type WorkflowTask = {
   id: string;
@@ -77,6 +80,8 @@ export type SessionDetail = Summary & {
 const record = (x: unknown): x is Record<string, unknown> =>
   x !== null && typeof x === 'object' && !Array.isArray(x);
 const nonnegative = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x) && x >= 0;
+const timelineMarker = (x: unknown): x is TimelineMarker => record(x) && nonnegative(x.offset_ms) &&
+  (x.severity === undefined || ['positive', 'warning', 'critical', 'neutral'].some(kind => kind === x.severity));
 const summary = (x: unknown): x is Summary =>
   record(x) &&
   typeof x.id === 'string' &&
@@ -85,6 +90,7 @@ const summary = (x: unknown): x is Summary =>
     (k) => x[k] == null || typeof x[k] === 'string',
   ) &&
   (x.quality_counts == null || validQualityCounts(x.quality_counts)) &&
+  (x.timeline_markers == null || (Array.isArray(x.timeline_markers) && x.timeline_markers.every(timelineMarker))) &&
   (x.recording_status == null || x.recording_status === 'complete' || x.recording_status === 'partial') &&
   (x.number == null || (nonnegative(x.number) && Number.isSafeInteger(x.number))) &&
   (x.duration_ms == null || nonnegative(x.duration_ms)) &&
@@ -103,8 +109,7 @@ export function parseAnalysis(a: unknown): Analysis {
   if (!record(a) || typeof a.status !== 'string'
     || (a.summary != null && typeof a.summary !== 'string')
     || (a.findings != null && (!Array.isArray(a.findings) || !a.findings.every(f =>
-      record(f) && nonnegative(f.offset_ms) && typeof f.label === 'string' && typeof f.detail === 'string'
-      && (f.severity === undefined || (typeof f.severity === 'string' && ['critical', 'warning', 'neutral'].includes(f.severity)))
+      record(f) && typeof f.label === 'string' && typeof f.detail === 'string' && timelineMarker(f)
     )))) throw invalid();
   return a as Analysis;
 }

@@ -4,7 +4,7 @@ import ThemeToggle from './ThemeToggle';
 import './journal-row.css';
 import { Waveform } from './Waveform';
 import { CallTimeline, type TimelineJump } from './CallTimeline';
-import { timestamp } from './callTimelineModel';
+import { timestamp, visibleTimelineMarkers } from './callTimelineModel';
 import { displayedPhone } from './callDetailModel';
 import { CallAnalysis } from './CallAnalysis';
 import { WorkflowPanel } from './WorkflowPanel';
@@ -218,19 +218,15 @@ function SortMenu({ value, onChange }: { value: Sort; onChange: (value: Sort) =>
   </details>;
 }
 
-const markerKinds = ['positive', 'warning', 'critical'] as const;
-function QualityMarks({ counts }: { counts: Summary['quality_counts'] }) {
-  const label = counts
-    ? `Положительные отметки — ${counts.positive}, предупреждения — ${counts.warning}, ошибки — ${counts.critical}`
-    : 'Нет данных о проверках';
-  const kinds = counts ? markerKinds.filter(kind => counts[kind] > 0) : [];
+const markerLabels = { positive: 'Удачная реплика', neutral: 'Нейтральный момент', warning: 'Затруднение', critical: 'Ошибка' };
+function QualityMarks({ session }: { session: Summary }) {
+  const markers = visibleTimelineMarkers(session.timeline_markers ?? [], session.duration_ms ?? 0);
+  const label = markers.map(m => timestamp(m.offset_ms) + ' · ' + markerLabels[m.severity ?? 'neutral']).join('; ') || 'На дорожке нет меток';
   return <span className="row-marks" title={label}>
     <span className="sr">{label}</span>
-    {counts && kinds.length ? kinds.map(kind =>
-      <span key={kind} className="mark-group" data-kind={kind} aria-hidden="true">
-        {counts[kind] > 4 ? <><i />{counts[kind]}</> :
-          Array.from({ length: counts[kind] }, (_, index) => <i key={index} />)}
-      </span>) : <span className="marks-empty" aria-hidden="true">—</span>}
+    {markers.length ? markers.map((m, i) =>
+      <i key={i} data-severity={m.severity ?? 'neutral'} data-offset-ms={m.offset_ms} aria-hidden="true" />
+    ) : <span className="marks-empty" aria-hidden="true">—</span>}
   </span>;
 }
 
@@ -308,7 +304,7 @@ function Journal() {
               <div className="column-head row-grid" aria-hidden="true">
                 <span>Звонок</span>
                 <span>Дата и время</span>
-                <span title="Зелёные — положительные отметки, оранжевые — предупреждения, красные — ошибки">Метки</span>
+                <span title="Ключевые моменты в порядке воспроизведения">Метки</span>
                 <span>Результат</span>
                 <span>Длительность</span>
 
@@ -348,7 +344,7 @@ function Journal() {
                           {date}
                           <small>{time}</small>
                         </span>
-                        <QualityMarks counts={s.quality_counts} />
+                        <QualityMarks session={s} />
                         <span className="outcome" data-kind={s.outcome ?? s.status} title={outcome(s)}>
                           <span>{shortOutcome(s)}</span>
                         </span>

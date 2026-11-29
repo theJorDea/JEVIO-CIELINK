@@ -323,7 +323,8 @@ def test_list_counts_sources_without_leaking_transcripts(store):
     rules = [{'code': code} for code in ('price_match', 'price_unverified', 'receipt_mismatch')]
     rules.append({'message': 'sensitive transcript'})
     fields = {'fields': [{'status': status} for status in ('match', 'unverified')]}
-    marks = [{'severity': severity} for severity in ('warning', 'critical', 'neutral')]
+    marks = [{'severity': severity, 'offset_ms': ms, 'label': 'private finding'}
+             for ms, severity in enumerate(('warning', 'critical', 'neutral', 'positive'), 1)]
     with store._connect() as c:
         receipt = dict(receipt_id='r', session_id=sid, operation_type='order')
         c.execute("""UPDATE sessions SET status='finished',outcome='order',analysis_status='complete',
@@ -333,11 +334,14 @@ def test_list_counts_sources_without_leaking_transcripts(store):
                   (sid, json.dumps(marks)))
     row, = store.list_sessions()
     assert row['ai_status'] == 'complete' and 'sensitive transcript' not in json.dumps(row)
-    assert row['quality_counts'] == dict(positive=2, warning=3, critical=2)
+    assert row['timeline_markers'] == [{key: m[key] for key in ('severity', 'offset_ms')} for m in marks]
+    assert 'private finding' not in json.dumps(row)
+    assert row['quality_counts'] == dict(positive=3, warning=3, critical=2)
     with store._connect() as c:
         c.execute("UPDATE call_analysis SET status='running',deadline=1 WHERE session_id=?", (sid,))
     row, = store.list_sessions()
     assert row['ai_status'] == 'error'
+    assert row['timeline_markers'] == []
     assert row['quality_counts'] == dict(positive=2, warning=2, critical=1)
     with store._connect() as c:
         receipt['session_id'] = 'another'

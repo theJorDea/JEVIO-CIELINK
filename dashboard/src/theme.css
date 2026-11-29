@@ -22,6 +22,9 @@
   --play: #d4c7e9; --play-ink: #27222f; --play-hover: #e5daf4;
   --metric-panel: #2d2837; --metric-ink: #f4eefc; --metric-note: #c8bfd5; --metric-rule: #50485f;
 }
+[data-severity=positive] { --marker-color: var(--dot-positive); }
+[data-severity=warning] { --marker-color: var(--dot-warning); }
+[data-severity=critical] { --marker-color: var(--dot-negative); }
 .theme-toggle {
   flex: none; display: grid; place-items: center; width: 36px; height: 36px; padding: 0;
   border: 1px solid var(--line); border-radius: 50%; background: var(--surface); color: var(--muted);

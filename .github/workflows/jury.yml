@@ -1,0 +1,27 @@
+name: Jury replay
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: uv sync --frozen --python 3.13
+      - run: npm --prefix dashboard ci && npm --prefix dashboard run build
+      - name: Start dashboard, verify recordings and CRM
+        shell: bash
+        run: |
+          .venv/bin/python -m cielink.jury serve > "$RUNNER_TEMP/jury.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for i in {1..30}; do
+            if curl -fsS http://127.0.0.1:5187/health > /dev/null; then break; fi
+            sleep 1
+          done
+          .venv/bin/python -m cielink.jury check

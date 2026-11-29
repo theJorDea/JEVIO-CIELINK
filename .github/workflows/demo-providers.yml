@@ -1,0 +1,33 @@
+name: Demo provider check
+on: workflow_dispatch
+permissions: {}
+jobs:
+  providers:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Synthesize a fixed Russian greeting
+        env:
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+        run: |
+          python - <<'PY'
+          import json, os, urllib.request
+          payload=json.dumps({'text':'Здравствуйте!', 'model_id':'eleven_v4_turbo','language_code':'ru'}).encode()
+          req=urllib.request.Request('https://api.elevenlabs.io/v1/text-to-speech/EXAVITQu4vr4xnSDxMaL/stream?output_format=pcm_24000',data=payload,headers={'Content-Type':'application/json','Accept':'audio/pcm','xi-api-key':os.environ['ELEVENLABS_API_KEY']})
+          with urllib.request.urlopen(req,timeout=25) as r:
+              data=r.read()
+              assert len(data)>2400 and r.headers.get_content_type() in ('audio/pcm','audio/x-pcm','application/octet-stream')
+          print('ElevenLabs returned audio:',len(data),'bytes PCM.')
+          PY
+      - name: Verify Polza on a fixed prompt
+        env:
+          POLZA_API_KEY: ${{ secrets.POLZA_API_KEY }}
+        run: |
+          python - <<'PY'
+          import json, os, urllib.request
+          payload=json.dumps({'model':'openai/gpt-6-luna','max_tokens':128,'messages':[{'role':'user','content':'Reply OK.'}]}).encode()
+          req=urllib.request.Request('https://api.polza.ai/api/v1/chat/completions',data=payload,headers={'Content-Type':'application/json','Authorization':'Bearer '+os.environ['POLZA_API_KEY']})
+          with urllib.request.urlopen(req,timeout=45) as r: assert json.load(r)['choices']
+          print('Polza returned a completion.')
+          PY

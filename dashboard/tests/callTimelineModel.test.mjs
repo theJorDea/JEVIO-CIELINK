@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { markerLanes, playbackPosition, transcript, segmentAt, timestamp, trackPeaks } from '../src/callTimelineModel.ts';
+import { markerLanes, playbackPosition, transcript, segmentAt, timestamp, trackPeaks, visibleTimelineMarkers } from '../src/callTimelineModel.ts';
 
 const event = (type, offset_ms, text) => ({type, offset_ms, text});
 test('participant peaks preserve silence and absolute offsets on the common ruler', () => {
@@ -19,6 +19,14 @@ test('close analysis markers stack without changing their playback offsets', () 
   const points = [500, 540, 8000, 11000].map(offset_ms => ({offset_ms}));
   assert.deepEqual(markerLanes(points, 10000, 600).map(({finding, lane}) => [finding.offset_ms, lane]),
     [[500, 0], [540, 1], [8000, 0]]);
+});
+test('journal dots mirror the visible pins, including neutral, in recording order', () => {
+  const points = [420, 700, 100, 70, -1, 400, 8000, 210].map((offset_ms, i) =>
+    ({offset_ms, severity: i % 2 ? 'critical' : 'neutral'}));
+  const row = visibleTimelineMarkers(points, 1000);
+  assert.deepEqual(row.map(p => p.offset_ms), [70, 100, 210, 400, 420]);
+  assert.deepEqual(markerLanes(points, 1000, 320).map(p => p.finding), row);
+  assert.deepEqual(visibleTimelineMarkers(points, 0), []);
 });
 test('one transcript turn per generated/delivered reply; use playback start and keep repeated turns', () => {
   const turns = transcript([

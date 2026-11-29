@@ -26,3 +26,5 @@ jobs:
       - run: node --test tests/*.test.mjs
       - run: npm ci && npm run build
         working-directory: dashboard
+      - run: npm test
+        working-directory: dashboard
