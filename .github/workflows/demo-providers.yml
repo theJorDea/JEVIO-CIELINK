@@ -15,12 +15,18 @@ jobs:
           import json, os, urllib.request
           payload=json.dumps({'text':'Здравствуйте!', 'model_id':'eleven_v4_turbo','language_code':'ru'}).encode()
           req=urllib.request.Request('https://api.elevenlabs.io/v1/text-to-speech/EXAVITQu4vr4xnSDxMaL/stream?output_format=pcm_24000',data=payload,headers={'Content-Type':'application/json','Accept':'audio/pcm','xi-api-key':os.environ['ELEVENLABS_API_KEY']})
-          with urllib.request.urlopen(req,timeout=25) as r:
-              data=r.read()
-              assert len(data)>2400 and r.headers.get_content_type() in ('audio/pcm','audio/x-pcm','application/octet-stream')
+          try:
+              with urllib.request.urlopen(req,timeout=25) as r:
+                  data=r.read()
+                  assert len(data)>2400 and r.headers.get_content_type() in ('audio/pcm','audio/x-pcm','application/octet-stream')
+          except urllib.error.HTTPError as e:
+              detail=json.loads(e.read()).get('detail',{})
+              status=detail.get('status') if isinstance(detail,dict) else None
+              raise SystemExit(f'ElevenLabs HTTP {e.code}: '+(status if isinstance(status,str) and status.isidentifier() and len(status)<64 else 'provider_error'))
           print('ElevenLabs returned audio:',len(data),'bytes PCM.')
           PY
       - name: Verify Polza on a fixed prompt
+        if: ${{ !cancelled() }}
         env:
           POLZA_API_KEY: ${{ secrets.POLZA_API_KEY }}
         run: |

@@ -23,7 +23,7 @@ uv run --frozen python -m cielink.jury serve
 
 В [звонке с исправлением корпуса](http://127.0.0.1:5187/?call=76bea2792dd0420cbc60a93a885f4ec2) включите запись и сравните итоговый корпус с квитанцией. Во втором терминале из корня клона выполните `uv run --frozen python -m cielink.jury check`. Ожидайте **6 звонков, 12 WAV-дорожек**, проверку CRM и статистики. При повторном запуске новые звонки сохраняются.
 
-**[Новый звонок с Serena или ElevenLabs, запись и разбор →](docs/jury-start.md)** · [Презентация](docs/defense-assets/cielink.pptx) · [Автопроверка чистого клона](https://github.com/theJorDea/JEVIO-CIELINK/actions/workflows/jury.yml)
+**[Новый звонок с Serena или ElevenLabs, запись и разбор →](docs/jury-start.md)** · [Презентация](docs/defense-assets/cielink.pptx) · [Три диалога и образцы обоих голосов (ZIP)](docs/defense-assets/demo-dialogues.zip) · [Автопроверка чистого клона](https://github.com/theJorDea/JEVIO-CIELINK/actions/workflows/jury.yml)
 
 ## Материалы проекта
 

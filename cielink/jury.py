@@ -2,17 +2,16 @@
 
 import argparse
 import asyncio
-from collections import Counter
-from contextlib import asynccontextmanager
 import hashlib
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import urllib.request
+from collections import Counter
+from contextlib import asynccontextmanager
+from pathlib import Path
 from zipfile import ZipFile
-
 
 ROOT = Path(__file__).resolve().parents[1]
 SEED = ROOT / "fixtures/jury/six-calls.zip"
@@ -151,14 +150,14 @@ def check(port):
     if price_findings != {"price_match": 16, "price_unverified": 12}:
         raise RuntimeError("Unexpected local price analysis: " + str(price_findings))
     if not isinstance(json.loads(read("/api/sessions/statistics/summary")), dict):
-        raise RuntimeError("Statistics unavailable")
+        raise TypeError("Statistics endpoint did not return an object")
     print(
         "OK: dashboard, 6 demo calls, 12 WAV tracks, local analysis, CRM and statistics"
     )
     print(f"{url}/?call={MOVE}")
 
 
-def voice(port, engine, probe):
+def voice(port, engine, probe, scenario):
     from .api import _load_env
 
     _load_env()
@@ -177,7 +176,16 @@ def voice(port, engine, probe):
     actual = "qwen" if engine == "serena" else "eleven-v4-turbo"
     env = dict(os.environ, PYTHONUTF8="1")
     if probe:
-        argv = ["-m", "cielink_asr.jury_probe", "--engine", actual, "--port", str(port)]
+        argv = [
+            "-m",
+            "cielink_asr.jury_probe",
+            "--engine",
+            actual,
+            "--port",
+            str(port),
+            "--scenario",
+            scenario,
+        ]
     else:
         device = subprocess.check_output(
             [
@@ -216,6 +224,12 @@ def main():
     cli.add_argument("--port", type=int, default=5187)
     cli.add_argument("--data-dir", type=Path, default=ROOT / "local-data/jury")
     cli.add_argument("--engine", choices=["serena", "eleven"], default="serena")
+    cli.add_argument(
+        "--scenario",
+        choices=["short", "move"],
+        default="short",
+        help="For probe: short farewell or a full five-turn correction and CRM receipt",
+    )
     args = cli.parse_args()
     if not 1 <= args.port <= 65535:
         cli.error("Port must be between 1 and 65535")
@@ -223,7 +237,7 @@ def main():
         return serve(args.port, args.data_dir.resolve())
     if args.action == "check":
         return check(args.port)
-    return voice(args.port, args.engine, args.action == "probe")
+    return voice(args.port, args.engine, args.action == "probe", args.scenario)
 
 
 if __name__ == "__main__":

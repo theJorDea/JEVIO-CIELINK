@@ -14,7 +14,7 @@ try {
     }
     & uv pip install --python $voicePython --index-url "https://download.pytorch.org/whl/$TorchBuild" "torch==2.8.0+$TorchBuild" "torchaudio==2.8.0+$TorchBuild"
     if ($LASTEXITCODE) { throw 'PyTorch installation failed.' }
-    & uv pip install --python $voicePython -e './voice-client[asr,qwen-tts]' 'qwen-tts==0.1.1' 'torch==2.8.0' 'torchaudio==2.8.0' 'sounddevice>=0.5,<1' 'httpx>=0.27,<1' 'websockets>=15,<18' 'num2words>=0.5.14,<1'
+    & uv pip install --python $voicePython -c 'scripts/jury-voice-constraints.txt' -e './voice-client[asr,qwen-tts]' 'qwen-tts==0.1.1' 'torch==2.8.0' 'torchaudio==2.8.0' 'sounddevice>=0.5,<1' 'httpx>=0.27,<1' 'websockets>=15,<18' 'num2words>=0.5.14,<1'
     if ($LASTEXITCODE) { throw 'GigaAM / voice installation failed.' }
     & $voicePython -c "import torch, torchaudio, sounddevice, qwen_tts, gigaam; print('CUDA:', torch.cuda.is_available())"
     if ($LASTEXITCODE) { throw 'Could not import the voice runtime.' }

@@ -860,7 +860,11 @@ def main() -> int:
     input_device = sd.query_devices(kind="input")
     source_rate = int(input_device["default_samplerate"])
     target_rate = 16_000
-    engine = GigaAMEngine(future_context_ms=args.context_ms, device=args.device)
+    # Reserve GPU memory for Qwen speech synthesis when both models run together.
+    asr_device = "cpu" if args.tts_engine == "qwen" else args.device
+    if args.tts_engine == "qwen":
+        torch.set_num_threads(min(6, torch.get_num_threads()))
+    engine = GigaAMEngine(future_context_ms=args.context_ms, device=asr_device)
     if args.live:
         warmup_started = time.monotonic()
         warmup = engine.new_session()
