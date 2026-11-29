@@ -50,6 +50,27 @@ def prepare(directory):
         stage.rename(directory)
 
 
+def restore_application_reviews(store):
+    # Older recordings can have a receipt and events but no stored application audit.
+    # The card already reconstructs this audit; statistics reads its stored snapshot.
+    with store._connect() as db:
+        ids = [
+            row[0]
+            for row in db.execute(
+                "SELECT id FROM sessions WHERE status='finished' AND outcome IN ('order','demo_application') "
+                "AND application_review IS NULL"
+            )
+        ]
+    for sid in ids:
+        audit = store.detail(sid)["application_review"]
+        if audit is not None:
+            with store._connect() as db:
+                db.execute(
+                    "UPDATE sessions SET application_review=? WHERE id=? AND application_review IS NULL",
+                    (json.dumps(audit, ensure_ascii=False), sid),
+                )
+
+
 def serve(port, directory):
     import uvicorn
     from fastapi.staticfiles import StaticFiles
@@ -74,6 +95,7 @@ def serve(port, directory):
     app = create_app()
     original_lifespan = app.router.lifespan_context
     store = ReviewStore()
+    restore_application_reviews(store)
 
     async def review(stop):
         while not stop.is_set():
@@ -149,8 +171,18 @@ def check(port):
                 )
     if price_findings != {"price_match": 16, "price_unverified": 12}:
         raise RuntimeError("Unexpected local price analysis: " + str(price_findings))
-    if not isinstance(json.loads(read("/api/sessions/statistics/summary")), dict):
-        raise TypeError("Statistics endpoint did not return an object")
+    stats = json.loads(read("/api/sessions/statistics/summary"))
+    if stats["applications"]["checked_calls"] < 4:
+        raise RuntimeError("Statistics is missing the four checked demo applications")
+    if len(calls) == len(demo_ids) and (
+        stats["applications"]["eligible_calls"] != 4
+        or stats["applications"]["missing_calls"] != 0
+        or stats["prices"]["match"] != 16
+        or stats["prices"]["unverified"] != 12
+    ):
+        raise RuntimeError(
+            "The initial dashboard statistics differ from the recorded demo"
+        )
     print(
         "OK: dashboard, 6 demo calls, 12 WAV tracks, local analysis, CRM and statistics"
     )
