@@ -120,12 +120,15 @@ def play(host, client, crm, mode, case):
             check(kind == case['outcome'] and receipt.get('operation_type') == kind, 'operation type differs')
             check(receipt.get('receipt_id') == rid and receipt.get('spoken_reference') == reference,
                   'review/CRM receipt identifiers differ')
-            check(receipt_texts and all(t.endswith(f'Номер {reference}.') and rid not in t for t in receipt_texts),
+            label = 'заявки' if kind == 'order' else 'обращения'
+            check(receipt_texts and all(f'Номер {label} {reference}.' in t and rid not in t for t in receipt_texts),
                   'spoken receipt number differs')
             check(receipt.get('confirmed_terms') == terms, 'review/CRM terms differ')
             check((terms['address'] or {}).get('house_id') == case['house'], 'wrong confirmed house')
             check((terms['offer'] or {}).get('offer_id') == case.get('offer'), 'wrong confirmed offer')
             check(terms['monthly_budget'] == case.get('monthly_budget'), 'wrong confirmed budget')
+            if 'phone' in case:
+                check(terms.get('phone') == case['phone'], 'wrong contact number')
     else:
         check(not rows and card['receipt'] is None, 'unexpected operation or receipt')
     starts = {}

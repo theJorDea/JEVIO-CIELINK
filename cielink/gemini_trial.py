@@ -3,12 +3,16 @@ import asyncio
 import json
 import os
 import re
+import sqlite3
+from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
+from anyio import CancelScope
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from .gemini import _post, MODEL
 from . import review_recording
+from .crm import OperationStore
 from .review import ReviewStore, router
 from .gemini_address import check_address
 from .trial_address_turn import AddressDraft
@@ -96,6 +100,21 @@ async def local_reply(text: str, phrase: str, facts: dict, *,
     return 'Не совсем понял. Повторите, пожалуйста.', 'local:clarify'
 
 
+def _save_trial_application(sid, facts, funnel):
+    dsn = os.getenv('CIELINK_CRM_URL')
+    if not dsn:
+        Path('local-data').mkdir(exist_ok=True)
+        dsn = 'sqlite:///local-data/crm.sqlite3'
+    crm = OperationStore(dsn)
+    args = dict(session_id=sid, operation_key=f'trial-application:{sid}', operation_type='order',
+                confirmed_terms={'address_text': facts['address'], 'offer': facts['offer'],
+                                 'phone': funnel.phone, 'equipment': funnel.router})
+    try:
+        return crm.record_operation(**args)
+    except TimeoutError:
+        return crm.recover_operation(**args)
+
+
 @app.websocket('/ws/voice')
 async def voice(ws: WebSocket):
     if ws.headers.get('origin') not in (None, 'http://' + ws.headers['host']):
@@ -108,6 +127,7 @@ async def voice(ws: WebSocket):
     funnel = TrialFunnel()
     asked_stage = None
     pending_address = None
+    receipt = None
     remote_dialogue = os.getenv('CIELINK_TRIAL_REMOTE_DIALOGUE') == '1'
     try:
         await ws.send_json({'type':'ready','session_id':sid,'config':{'llm':MODEL if remote_dialogue else 'rules'},'greeting':greeting,
@@ -156,6 +176,19 @@ async def voice(ws: WebSocket):
                             answer += ' ' + funnel.question(facts['offer'])
                 elif result := await funnel.reply(text, phrase, facts, contact):
                     answer, route = result
+                    if route == 'funnel:commit':
+                        try:
+                            with CancelScope(shield=True):
+                                receipt = await asyncio.to_thread(_save_trial_application, sid, facts, funnel)
+                        except (OSError, ValueError, sqlite3.Error):
+                            answer = 'Не удалось сохранить учебную заявку. ' + funnel.question(facts['offer'])
+                            route = 'funnel:application'
+                        else:
+                            funnel.stage = 'completed'
+                            answer = f'Учебная заявка сохранена. Номер заявки {receipt.spoken_reference}.'
+                            route = 'funnel:completed'
+                    elif route == 'funnel:completed' and receipt:
+                        answer = f'Учебная заявка уже сохранена. Номер заявки {receipt.spoken_reference}.'
                     if pending_address and route == 'funnel:address' and phrase not in {'не', 'нет'}:
                         answer, route = pending_address, 'address:clarify'
                 elif remote_dialogue and not pending_address:
@@ -181,6 +214,11 @@ async def voice(ws: WebSocket):
         pass
     finally:
         review_recording.revoke(ws, sid)
-        store.finish_session(sid, 'demo_application' if funnel.stage == 'completed' else 'no_action',
+        journal_receipt = asdict(receipt) if receipt else None
+        if journal_receipt:
+            journal_receipt['confirmed_terms']['phone'] = funnel.masked_phone
+        store.finish_session(sid, 'demo_application' if receipt else 'no_action',
+                             receipt=journal_receipt,
                              address=facts.get('address'), coverage_status=facts.get('coverage_status'),
-                             offer=facts.get('offer'), phone=funnel.masked_phone if funnel.stage == 'completed' else None)
+                             offer=facts.get('offer'), phone=funnel.masked_phone if funnel.stage == 'completed' else None,
+                             demo_equipment=funnel.router if funnel.stage == 'completed' else None)

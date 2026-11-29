@@ -173,6 +173,68 @@ def test_live_ignores_noise_and_waits_for_an_unfinished_address(monkeypatch):
                     ('playback_interrupted', None), ('final', 'Стоп, корпус второй.')]
 
 
+def test_cough_with_empty_asr_keeps_the_pending_receipt(monkeypatch):
+    from queue import Queue
+    from threading import Event
+    from cielink_asr.wait_cue import WaitCue
+
+    incoming = Queue()
+    reply_enqueued = Event()
+    finals, playback, spoken = [], [], []
+    receipt = 'Заявка оформлена. Номер заявки семь.'
+    first_read = True
+
+    def receive_reply(on_progress):
+        nonlocal first_read
+        if not first_read:
+            reply_enqueued.set()  # The reader has already queued the previous reply.
+        first_read = False
+        reply = incoming.get(timeout=3)
+        if reply is None:
+            raise EOFError
+        return 1, reply
+
+    def send_final(text):
+        finals.append(text)
+        return 1
+
+    backend = SimpleNamespace(greeting=None, send_final=send_final, receive_reply=receive_reply,
+                              send=lambda event, **data: playback.append((event, data['reply_id'])),
+                              close=lambda: incoming.put(None))
+    monkeypatch.setattr(echo, '_VoiceBackend', lambda *a, **kw: backend)
+    monkeypatch.setattr(WaitCue, 'load', lambda *_: WaitCue(np.ones(320)))
+
+    def frames():
+        yield from [1] * 5 + [0] * 5  # Valid final, still awaiting its reply.
+        yield from [1] * 5  # Cough opens VAD before the reply arrives.
+        incoming.put(('receipt-id', receipt, 'continue'))
+        assert reply_enqueued.wait(3)
+        yield from [0] * 15
+
+    _mock_audio_input(monkeypatch, frames())
+    transcripts = iter(['Да, номер верный.', ''])
+    finished = []
+
+    def new_session():
+        result = SimpleNamespace(e2e_delta='', e2e_text=next(transcripts))
+        def finish():
+            finished.append(result.e2e_text)
+            return result
+        return SimpleNamespace(feed=lambda _: result, finish=finish)
+
+    def synthesize(text):
+        spoken.append(text)
+        return np.ones(320, dtype='float32')
+
+    with pytest.raises(StopIteration):
+        echo._run_live_conversation(sample_rate=16000, engine=SimpleNamespace(new_session=new_session),
+                                    synthesizer=SimpleNamespace(sample_rate=16000, synthesize=synthesize),
+                                    llm=None, system_prompt='', silence_ms=80, threshold=.5, voice_url='ws://test')
+    assert finished == ['Да, номер верный.', ''] and finals == ['Да, номер верный.']
+    assert spoken == [receipt]
+    assert playback == [('playback_started', 'receipt-id'), ('playback_ended', 'receipt-id')]
+
+
 @pytest.mark.parametrize(('partial', 'internal_pause', 'expected_ms'), [
     ('Добрый день!', 0, 1200),
     ('Мой бюджет не больше', 0, 1800),
@@ -300,3 +362,22 @@ def test_greeting_prefix_does_not_submit_before_quiet_followup(monkeypatch):
             llm=None, system_prompt='', silence_ms=1200, threshold=.5, voice_url='ws://test',
         )
     assert spoken == ['Здравствуйте, хотел бы подключить интернет.']
+
+
+@pytest.mark.parametrize(('flags', 'expected'), [([], 'eleven-v4-turbo'), (['--tts-engine', 'eleven-flash-v2.5'], 'eleven-flash-v2.5')])
+def test_live_backend_uses_selected_voice_without_starting_a_client_llm(monkeypatch, flags, expected):
+    import sys
+    from cielink_asr import streaming, tts
+
+    selected = []
+    session = SimpleNamespace(feed=lambda chunk: None, finish=lambda: None)
+    monkeypatch.setitem(sys.modules, 'sounddevice', SimpleNamespace(query_devices=lambda **_: {'default_samplerate': 16000}))
+    monkeypatch.setattr(streaming, 'GigaAMEngine', lambda **_: SimpleNamespace(new_session=lambda: session))
+    monkeypatch.setattr(tts, 'ElevenTurboTTS', lambda **kw: SimpleNamespace(
+        speaker='test', model=kw['model'], close=lambda: None))
+    monkeypatch.setattr(echo, '_run_live_conversation', lambda **kw: selected.append(
+        (kw['tts_engine'], kw['synthesizer'].model, kw['llm'])))
+    monkeypatch.setattr(sys, 'argv', ['cielink-echo', '--live', '--no-tts-fallback', *flags])
+    monkeypatch.setenv('CIELINK_LLM_PROVIDER', 'polza')
+    assert echo.main() == 0
+    assert selected == [(expected, expected, None)]

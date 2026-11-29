@@ -181,10 +181,11 @@ async def run_call(agi, speech, store, review, directory):
             terminal = bool(dialogue.receipt or dialogue.finished)
             complete = play(reply, detect=not terminal)
             if complete:
-                dialogue.delivered()
+                dialogue.delivered(reply)
                 offer = state.active_offer.model_dump(mode='json') if state.active_offer else None
                 end = offset()
-                review.append_event(sid, 'offer_verified', end, json.dumps(offer, ensure_ascii=False))
+                kind, snapshot = rules.price_evidence(reply, offer)
+                review.append_event(sid, kind, end, json.dumps(snapshot, ensure_ascii=False))
                 review.append_event(sid, 'playback_ended', end, reply)
                 if terminal:
                     outcome = 'no_action'
@@ -206,12 +207,13 @@ async def run_call(agi, speech, store, review, directory):
             reply = await dialogue.respond(state, text)
         raise RuntimeError('turn limit')
     except Hangup:
-        outcome = 'disconnected'
+        outcome = 'no_action' if dialogue.no_action else 'disconnected'
         raise
     finally:
         await rules.reads.close()
         receipt = asdict(dialogue.receipt) if dialogue.receipt else None
         review.finish_session(sid, receipt['operation_type'] if receipt else outcome, receipt=receipt,
+                              phone=dialogue.masked_phone,
                               offer=offer, coverage_status=rules.coverage_status,
                               address=rules.describe(state.address) if state.address else None)
 

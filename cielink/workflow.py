@@ -83,22 +83,12 @@ def build_workflow(
     outcome = session.get("outcome")
     coverage = session.get("coverage_status")
     receipt = session.get("receipt")
-    receipt_ok = isinstance(receipt, Mapping) and bool(receipt.get("receipt_id") or receipt.get("id"))
+    receipt_ok = session.get('receipt_linked', isinstance(receipt, Mapping) and bool(receipt.get("receipt_id") or receipt.get("id")))
     address = session.get("address")
     tasks: list[dict[str, Any]] = []
 
     if outcome == "order":
-        if receipt_ok:
-            _task(
-                tasks,
-                id="crm-verification",
-                kind="crm_verification",
-                priority="medium",
-                title="Проверить заявку в CRM",
-                detail="Заявка оформлена, квитанция сохранена. Проверьте запись и контакт клиента.",
-                action="Открыть заявку CRM",
-            )
-        else:
+        if not receipt_ok:
             _task(
                 tasks,
                 id="crm-verification",
@@ -119,6 +109,15 @@ def build_workflow(
                 detail="Для оформленной заявки не сохранён номер телефона.",
                 action="Запросить номер телефона",
             )
+
+    application = session.get('application_review')
+    if isinstance(application, Mapping) and application['status'] == 'review':
+        fields = [field for field in application['fields'] if field['status'] != 'match']
+        source = next((field['offset_ms'] for field in fields if field['offset_ms'] is not None), None)
+        _task(tasks, id='application-review', kind='quality_review', priority='high',
+              title='Сверить данные заявки',
+              detail='Проверьте поля по записи: ' + ', '.join(field['label'].lower() for field in fields) + '.',
+              action='Сверить с записью', source=_event('final', source) if source is not None else None)
 
     if outcome == "coverage_request" or coverage == "unknown":
         address_detail = f" по адресу {address}" if address else ""
@@ -175,14 +174,14 @@ def build_workflow(
             source=_source(events, "final", "playback_interrupted"),
         )
 
-    if _has_finding(findings, "operation_unverified", "operation_mismatch", "receipt_mismatch"):
+    if _has_finding(findings, "operation_unverified", "receipt_unverified", "operation_mismatch", "receipt_mismatch"):
         _task(
             tasks,
             id="crm-evidence",
             kind="crm_verification",
             priority="high",
             title="Сверить операцию с CRM",
-            detail="В разговоре есть расхождение между озвученной операцией и сохранённой квитанцией.",
+            detail="Сверьте озвученную операцию и номер с квитанцией CRM этого звонка.",
             action="Открыть проверку CRM",
         )
     if _has_finding(findings, "price_mismatch", "price_unverified"):

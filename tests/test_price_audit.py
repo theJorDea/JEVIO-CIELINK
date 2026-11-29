@@ -59,6 +59,32 @@ def test_unqualified_rate_and_labeled_postpromo():
         'Ежемесячно 890 рублей в течение 3 мес.; затем ежемесячно 890 рублей.', no_promo))
 
 
+def test_numbered_rates_are_bound_to_their_offer_and_period_only():
+    first = dict(QUOTE, offer_id='promo', name='Акция', house_id='training-house', catalog_version='v1')
+    second = dict(first, offer_id='standard', name='Обычный', periods=[{'months': None, 'monthly_price': '1500'}])
+    full = ('Первый — Акция, до 400 мегабит в секунду, 400,50 рублей в месяц в течение 3 месяцев, '
+            'затем 890 рублей в месяц. Второй — Обычный, скорость уточнит специалист, 1500 рублей в месяц.')
+    short = 'Первый — 890 рублей в месяц после акции. Второй — 1500 рублей в месяц без акции.'
+
+    def verdicts(text, pair, *, interrupted=False):
+        events = [('tariffs_compared', 50, json.dumps(pair))]
+        if interrupted:
+            events.append(('playback_interrupted', 50, None))
+        events.append(('playback_ended', 50, text))
+        return [f['code'] for f in _review(events, None) if 'code' in f]
+
+    assert verdicts(full, [first, second]) == ['price_match'] * 4
+    swapped = full.replace('400,50 рублей', '890 рублей').replace('затем 890', 'затем 400,50')
+    assert verdicts(swapped, [first, second]) == ['price_mismatch', 'price_match', 'price_mismatch', 'price_match']
+    assert verdicts(short.replace('1500', '890'), [first, second]) == ['price_match', 'price_mismatch']
+    assert verdicts(short, [second, first])[0] != 'price_match'
+    assert verdicts(short, [first, dict(second, house_id='elsewhere')]) == ['price_unverified'] * 2
+    assert verdicts(full.replace('Первый — Акция', 'Первый — Обычный'), [first, second]) == ['price_unverified'] * 3 + ['price_match']
+    assert verdicts(short, [first, second], interrupted=True) == ['price_unverified'] * 2
+    assert [f['code'] for f in delivered(full, first)] == ['price_unverified'] * 4
+    assert not verdicts('Первый — 1500 рублей разово. Второй — 1500 рублей в месяц?', [first, second])
+
+
 def test_missing_and_interrupted_evidence_is_not_a_match():
     findings = delivered('Сегодня внести 800 рублей: аванс 800, обязательные доплаты 0. '
                          'Далее ежемесячно 400 рублей.', {'advance': 800})

@@ -1,0 +1,21 @@
+﻿Сценарий;Озвучка оператора;Реплика в сценарии;Порог 1200 мс — до первого звука, мс;Порог 950 мс — до первого звука, мс;Выигрыш при 950 мс, мс;SHA-256 речевого фрагмента абонента в обоих прогонах;Обе CRM;Текст ASR совпал;Текст ответа совпал
+Семейный тариф;Eleven Flash v2.5;1;1600;1680;-80;c608a451ef1bb17f96be3ed19ff4e4aa59197ebcaa1ffccd9eecbb82ea18c175;order;да;да
+Семейный тариф;Eleven Flash v2.5;2;2040;1680;360;9c403a12a13bf4a63347fd46cde4f0f3b6ae7b5b8bcc79efaccc7299d2e8eec2;order;да;да
+Семейный тариф;Eleven Flash v2.5;3;1960;1380;580;ce38269ae07d538761a7ae97d8ab6acb869101913cf7f1c3aedf59c069472569;order;да;да
+Семейный тариф;Eleven Flash v2.5;4;2080;1380;700;7f8cb9bd3d4b23447022504fa6164b7253daac5b413a492b5c6c4524c306c3d1;order;да;да
+Семейный тариф;Eleven Flash v2.5;5;1540;1340;200;4febc2227ae9fd9dc794962a687ef7cbec52325fc0ba218c0257965c62990f68;order;да;да
+Семейный тариф;Eleven Flash v2.5;6;1560;1440;120;e2b1c2a06fcadb10d35036a5f5a4bad172b0391e84d651cf1308366813c656ba;order;да;нет
+Семейный тариф;Eleven Flash v2.5;7;1560;1480;80;5c6c7fd7f6da80c897bc63eccebebe6bad4c3448521036aa9ed66d6c7e52605d;order;да;да
+Переезд;Eleven v4 Turbo;1;1940;1540;400;4cbc93765d6d3b2e581e286cefe2e67b043276573bc31b20f6bba9a4c6dc139f;coverage_request;да;да
+Переезд;Eleven v4 Turbo;2;4760;1480;3280;be78e8a8eb14782b1861c80d8a1990653edf77fbd3103e81ee273894338ba9f7;coverage_request;нет;да
+Переезд;Eleven v4 Turbo;3;1720;1460;260;318bf30b1a5e2dcacf4f39a856314ea225f7e94e41c194747a034d354ae21fdc;coverage_request;да;да
+Переезд;Eleven v4 Turbo;4;1600;1400;200;efae9fb22cbe655b4f3cab6c83e549debbef84fedd303ff53db04172b57983fd;coverage_request;да;да
+Переезд;Eleven v4 Turbo;5;1720;1360;360;d61335ab542080a3fd955148418e5fea237aebaba3cb04ecc81031acff0a0d07;coverage_request;да;да
+Поправка адреса и пинг;Eleven Flash v2.5;1;1680;1520;160;55204c6d34fb981a070a8fe069821d124d43c7f48939d0d168ea2252dd5d0437;order;да;да
+Поправка адреса и пинг;Eleven Flash v2.5;2;1600;2040;-440;f31ce8998a0f9114183be918a743afaafc363da7b5e255bacdf622fd73c844d8;order;да;да
+Поправка адреса и пинг;Eleven Flash v2.5;3;1520;2160;-640;5fa5964b00498208c2987633a4702ac763e91a8a59ed094971b11900298fc5f8;order;да;да
+Поправка адреса и пинг;Eleven Flash v2.5;4;2160;1980;180;15375957f28cc9d572ecad2e12c3a7c4dfa5cc1d9c37c230e4065333a43fb521;order;да;да
+Поправка адреса и пинг;Eleven Flash v2.5;5;1700;1960;-260;7f8cb9bd3d4b23447022504fa6164b7253daac5b413a492b5c6c4524c306c3d1;order;да;да
+Поправка адреса и пинг;Eleven Flash v2.5;6;1680;1660;20;4febc2227ae9fd9dc794962a687ef7cbec52325fc0ba218c0257965c62990f68;order;да;да
+Поправка адреса и пинг;Eleven Flash v2.5;7;1960;1500;460;e2b1c2a06fcadb10d35036a5f5a4bad172b0391e84d651cf1308366813c656ba;order;да;нет
+Поправка адреса и пинг;Eleven Flash v2.5;8;2720;1560;1160;5c6c7fd7f6da80c897bc63eccebebe6bad4c3448521036aa9ed66d6c7e52605d;order;да;да

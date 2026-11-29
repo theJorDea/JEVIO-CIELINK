@@ -67,6 +67,6 @@
   "synthetic_house_eligibility": [
     {"house_id": "training-house-a", "eligible_offer_ids": ["t-400-500-monthly", "hochu-skynet-400"]},
     {"house_id": "training-house-b", "eligible_offer_ids": ["t-800-1000-monthly", "hochu-skynet-1000"]},
-    {"house_id": "demo-pushkina-12-k13", "eligible_offer_ids": ["demo-promo-400"]}
+    {"house_id": "demo-pushkina-12-k13", "eligible_offer_ids": ["demo-promo-400", "t-400-500-monthly"]}
   ]
 }

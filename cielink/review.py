@@ -1,5 +1,6 @@
 """Local training review store and API. Run `python -m cielink.review` after calls."""
 import argparse
+import asyncio
 from contextlib import asynccontextmanager, closing, contextmanager
 from decimal import Decimal, InvalidOperation
 from ipaddress import ip_address
@@ -13,11 +14,14 @@ import sqlite3
 from stat import S_ISREG
 import struct
 import wave
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 
+from .application_review import detail_phone, verify_application
+from .journal_statistics import LINKED_RECEIPT_SQL, journal_statistics, scoped_code
 from . import call_analysis, workflow
 
 
@@ -88,16 +92,21 @@ def _raw_enabled():
     return os.getenv('CIELINK_ALLOW_RAW_RECORDINGS') == '1'
 
 
+def _review_path(db=None):
+    return Path(db or os.getenv('CIELINK_REVIEW_DB', 'local-data/review.sqlite3'))
+
+
 class ReviewStore:
-    def __init__(self, db=None):
-        self.db = Path(db or os.getenv('CIELINK_REVIEW_DB', 'local-data/review.sqlite3'))
+    def __init__(self, db=None, *, recover_jobs=True):
+        self.db = _review_path(db)
         self.db.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(_SCHEMA + call_analysis.SCHEMA)
             columns = {'sessions': {'address': 'TEXT', 'number': 'INTEGER', 'started_at': 'TEXT',
                                     'phone': 'TEXT', 'connection_type': 'TEXT', 'recording_status': 'TEXT',
-                                    'tts_engine': 'TEXT'},
-                       'tracks': {'duration_ms': 'INTEGER', 'preview_key': 'TEXT', 'preview': 'TEXT'}}
+                                    'tts_engine': 'TEXT', 'application_review': 'TEXT'},
+                       'tracks': {'duration_ms': 'INTEGER', 'preview_key': 'TEXT', 'preview': 'TEXT'},
+                       'events': {'route': 'TEXT', 'decision_ms': 'INTEGER'}}
             def existing(table):
                 return {r['name'] for r in conn.execute(f'PRAGMA table_info({table})')}
             if any(fields.keys() - existing(table) for table, fields in columns.items()):
@@ -114,7 +123,8 @@ class ReviewStore:
                     conn.execute('''UPDATE tracks SET duration_ms=(SELECT duration_ms FROM recording_imports
                                     WHERE track_id=tracks.id) WHERE duration_ms IS NULL''')
 
-        call_analysis.recover(self)
+        if recover_jobs:
+            call_analysis.recover(self)
 
     @contextmanager
     def _connect(self):
@@ -142,10 +152,10 @@ class ReviewStore:
                 raise ValueError('Session is absent or finished')
             yield c
 
-    def append_event(self, session_id, type, offset_ms, text=None):
+    def append_event(self, session_id, type, offset_ms, text=None, *, route=None, decision_ms=None):
         with self._active(session_id) as c:
-            c.execute('INSERT INTO events(session_id,type,offset_ms,text) VALUES (?,?,?,?)',
-                      (session_id, type, offset_ms, text))
+            c.execute('INSERT INTO events(session_id,type,offset_ms,text,route,decision_ms) VALUES (?,?,?,?,?,?)',
+                      (session_id, type, offset_ms, text, route, decision_ms))
 
     def add_track(self, session_id, role, path, start_ms=0):
         root = _recording_root()
@@ -172,10 +182,21 @@ class ReviewStore:
             c.executemany('INSERT INTO tracks(session_id,role,path,start_ms,duration_ms) VALUES (?,?,?,?,?)', entries)
             c.execute('UPDATE sessions SET recording_status=? WHERE id=?', (status, session_id))
 
-    def finish_session(self, session_id, outcome, *, receipt=None, offer=None, coverage_status=None, address=None, phone=None):
+    def finish_session(self, session_id, outcome, *, receipt=None, offer=None, coverage_status=None,
+                       address=None, phone=None, demo_equipment=None, advisor_events=()):
         with self._active(session_id) as c:
             c.execute("UPDATE sessions SET status='finished',outcome=?,receipt=?,offer=?,coverage_status=?,address=?,phone=COALESCE(?,phone) WHERE id=?",
                       (outcome, json.dumps(receipt), json.dumps(offer), coverage_status, address, phone, session_id))
+            if outcome in {'order', 'demo_application'}:
+                snapshot = dict(c.execute('SELECT outcome,address,phone,connection_type FROM sessions WHERE id=?',
+                                          (session_id,)).fetchone(), receipt=receipt, offer=offer)
+                check = verify_application(snapshot, [dict(event) for event in self._events(c, session_id)],
+                                           demo_equipment=demo_equipment)
+                c.execute('UPDATE sessions SET application_review=? WHERE id=?',
+                          (json.dumps(check, ensure_ascii=False), session_id))
+            if advisor_events:
+                c.executemany("INSERT INTO events(session_id,type,offset_ms,text) VALUES (?,'advisor',?,?)",
+                              [(session_id, offset, text) for offset, text in advisor_events])
             queued = call_analysis.enqueue(c, session_id)
         if queued:
             call_analysis.recover(self)
@@ -185,6 +206,33 @@ class ReviewStore:
         sessions = {row['id']: row for row in rows}
         if not rows:
             return
+        # Project only codes, never the text of findings, into journal summaries.
+        query = f"""SELECT s.id, a.status AS ai, a.deadline, {LINKED_RECEIPT_SQL} AS linked,
+            (SELECT json_group_array(json_extract(value,'$.code'))
+                FROM json_each(CASE WHEN s.analysis_status='complete' AND json_valid(s.findings)
+                               THEN s.findings END) WHERE type='object') AS rules,
+            (SELECT json_group_array(json_extract(value,'$.severity'))
+                FROM json_each(CASE WHEN a.status='complete' AND json_valid(a.findings)
+                               THEN a.findings END) WHERE type='object') AS coaching,
+            (SELECT json_group_array(json_extract(value,'$.status'))
+                FROM json_each(CASE WHEN json_valid(s.application_review) THEN s.application_review END, '$.fields')
+                WHERE type='object') AS fields
+            FROM sessions s LEFT JOIN call_analysis a ON a.session_id=s.id"""
+        for item in c.execute(query + (' WHERE s.id=?' if detail else ''), (rows[0]['id'],) if detail else ()):
+            row = sessions[item['id']]
+            row['receipt_linked'] = bool(item['linked'])
+            row['ai_status'] = call_analysis.effective_status(item['ai'], item['deadline'], row['status'])
+            counts = dict(positive=0, warning=0, critical=0)
+            for source in ('rules', 'coaching', 'fields'):
+                for code in json.loads(item[source]):
+                    code = scoped_code(code, item['linked'])
+                    if code in ('price_match', 'receipt_match', 'operation_match', 'match'):
+                        counts['positive'] += 1
+                    elif code in ('price_unverified', 'operation_unverified', 'receipt_unverified', 'unverified', 'warning'):
+                        counts['warning'] += 1
+                    elif code in ('price_mismatch', 'receipt_mismatch', 'operation_mismatch', 'mismatch', 'critical'):
+                        counts['critical'] += 1
+            row['quality_counts'] = counts
         for row in rows:
             row.update(has_audio=False, peaks=[])
         tracks = c.execute('SELECT * FROM tracks ' + ('WHERE session_id=? ' if detail else '') +
@@ -251,19 +299,39 @@ class ReviewStore:
                 return None
             result = dict(row)
             result['analysis'] = call_analysis.detail(c, session_id, row['status'])
+            result['can_analyze'] = row['status'] == 'finished' and call_analysis.can_request(session_id)
             for key in ('receipt', 'offer', 'findings'):
                 result[key] = json.loads(result[key]) if result[key] is not None else None
-            result['events'] = [dict(e) for e in self._events(c, session_id)]
+            result['events'] = [
+                {k: v for k, v in dict(e).items() if v is not None or k not in ('route', 'decision_ms')}
+                for e in self._events(c, session_id, timing=True)
+            ]
+            snapshot = result['application_review']
+            result['application_review'] = (json.loads(snapshot) if snapshot else
+                                            verify_application(result, result['events']) if row['status'] == 'finished' else None)
             result['duration_ms'] = result['events'][-1]['offset_ms'] if result['events'] else None
             result['tracks'] = []
             self._journal(c, [result], detail=True)
+            result['display_phone'] = detail_phone(result, result['events'], receipt_linked=result['receipt_linked'])
+            if not result['receipt_linked']:
+                for finding in result['findings'] or []:
+                    code = finding.get('code')
+                    if (scoped := scoped_code(code, False)) != code:
+                        finding['code'] = scoped
+                        finding['message'] = 'Для проверки этого утверждения нужна квитанция CRM, связанная с этим звонком и операцией.'
+                application = result['application_review']
+                if application:
+                    application.update(status='review', equipment=None, phone_scope=None)
+                    for field in application['fields']:
+                        field.update(status=scoped_code(field['status'], False), heard=None)
             result['workflow'] = workflow.build_workflow(
                 result, result['events'], result['findings'], result['analysis'])
             return result
 
     @staticmethod
-    def _events(c, sid):
-        return c.execute('SELECT type,offset_ms,text FROM events WHERE session_id=? ORDER BY offset_ms,id', (sid,))
+    def _events(c, sid, *, timing=False):
+        fields = 'type,offset_ms,text,route,decision_ms' if timing else 'type,offset_ms,text'
+        return c.execute(f'SELECT {fields} FROM events WHERE session_id=? ORDER BY offset_ms,id', (sid,))
 
     def analyze_next(self):
         # Finished event streams are immutable. Snapshot then release the database
@@ -382,16 +450,50 @@ _OPS = {
     'заявка на подключение оформлена': 'order', 'оформлю заявку на подключение': 'order',
     'запрос на проверку дома отправлен': 'coverage_request', 'отправлю запрос на проверку дома': 'coverage_request',
     'вопрос передан специалисту': 'handoff', 'передам вопрос специалисту': 'handoff',
+    'запрос на проверку дома сохранён': 'coverage_request', 'вопрос для специалиста записан': 'handoff',
 }
 
 
-def _audit_delivery(text, offer, receipt):
+_NUMBERED_PRICE = re.compile(
+    r'(?P<option>первый|второй) — (?:(?P<name>[^,!?]+), '
+    r'(?:до \d+ мегабит в секунду|\d+ или \d+ мегабит в секунду в зависимости от технологии дома'
+    r'|скорость уточнит специалист), )?(?P<prices>\d.+)'
+)
+
+
+def _audit_numbered_price(match, compared):
+    option, name, prices = match.group('option', 'name', 'prices')
+    quote = None
+    if isinstance(compared, list) and len(compared) == 2 and all(isinstance(o, dict) for o in compared):
+        first, second = compared
+        selected = first if option == 'первый' else second
+        if (first.get('offer_id') and second.get('offer_id') and first['offer_id'] != second['offer_id']
+                and first.get('house_id') and first['house_id'] == second.get('house_id')
+                and first.get('catalog_version') and first['catalog_version'] == second.get('catalog_version')
+                and (name is None or name == str(selected.get('name', '')).casefold())):
+            quote = selected
+    if prices.endswith(' после акции'):
+        prices = 'после акции ' + prices.removesuffix(' после акции')
+    elif prices.endswith(' без акции'):
+        rate = re.fullmatch(_MONTHLY, prices.removesuffix(' без акции'))
+        if not rate:
+            return
+        prices = 'у этого тарифа нет акции: ежемесячная цена ' + (rate[1] or rate[2]) + ' рублей'
+    for code, message in _audit_prices(prices.replace(', затем ', '; затем '), quote):
+        reason = ' Нет привязанного снимка этого варианта.' if quote is None else ''
+        yield code, f'{option.capitalize()} тариф. {message}{reason}'
+
+
+def _audit_delivery(text, offer, receipt, *, compared=None):
     # Match complete affirmative clauses only: budgets, questions, negations and
     # generated-but-interrupted replies cannot establish a promise.
     clauses = re.split(r'(?<=[.!?])\s+', text.strip().casefold())
     for clause in clauses:
         clause = clause.rstrip('.!')
-        yield from _audit_prices(clause, offer)
+        if numbered := _NUMBERED_PRICE.fullmatch(clause):
+            yield from _audit_numbered_price(numbered, compared)
+        else:
+            yield from _audit_prices(clause, offer)
         operation = _OPS.get(clause)
         if operation:
             actual = receipt.get('operation_type') if isinstance(receipt, dict) else None
@@ -402,6 +504,8 @@ def _audit_delivery(text, offer, receipt):
             else:
                 yield 'operation_match', f'Квитанция подтверждает озвученную операцию {actual}.'
     saved = re.fullmatch(r'(?:сохранено|операция уже сохранена)\. номер ([\w-]+)\.?', text.strip(), flags=re.I)
+    if not saved and clauses and clauses[0].rstrip('.!') in _OPS:
+        saved = re.fullmatch(r'номер (?:заявки|обращения) ([\w-]+)\.', clauses[1]) if len(clauses) > 1 else None
     if saved:
         # Historical snapshots actually used the UUID as the spoken number.
         actual_id = receipt.get('spoken_reference', receipt.get('receipt_id')) if isinstance(receipt, dict) else None
@@ -423,12 +527,13 @@ def _review(events, receipt):
             playback_start = offset
         elif kind in ('final', 'reply_generated', 'playback_interrupted', 'text_displayed'):
             playback_start = None
-        if kind == 'offer_verified':
-            bound = (offset, json.loads(text))
+        if kind in ('offer_verified', 'tariffs_compared'):
+            bound = (offset, kind, json.loads(text))
             continue
         if kind in ('playback_ended', 'text_displayed') and text:
-            offer = bound[1] if bound and bound[0] == offset else None
-            for code, message in _audit_delivery(text, offer, receipt):
+            offer = bound[2] if bound and bound[:2] == (offset, 'offer_verified') else None
+            compared = bound[2] if bound and bound[:2] == (offset, 'tariffs_compared') else None
+            for code, message in _audit_delivery(text, offer, receipt, compared=compared):
                 start = playback_start if code.startswith('price_') and playback_start is not None else offset
                 findings.append(dict(start_ms=start, end_ms=offset, code=code, message=message))
         if kind == 'playback_ended':
@@ -479,12 +584,85 @@ def sessions():
     return ReviewStore().list_sessions()
 
 
+@router.get('/statistics/summary')
+def statistics_summary():
+    return journal_statistics(_review_path())
+
+
 @router.get('/{session_id}')
 def session_detail(session_id: str):
     result = ReviewStore().detail(session_id)
     if result is None:
         raise HTTPException(404, 'Session not found')
+    receipt = result['receipt']
+    if isinstance(receipt, dict) and not result['receipt_linked']:
+        terms = receipt.get('confirmed_terms')
+        if isinstance(terms, dict):
+            terms.pop('phone', None)
     return result
+
+
+@router.get('/{session_id}/analysis/stream')
+def analysis_stream(session_id: str):
+    store = ReviewStore(recover_jobs=False)
+
+    def read():
+        with store._connect() as c:
+            row = c.execute('SELECT status FROM sessions WHERE id=?', (session_id,)).fetchone()
+            return call_analysis.detail(c, session_id, row['status']) if row else None
+
+    initial = read()
+    if initial is None:
+        raise HTTPException(404, 'Звонок не найден.')
+
+    async def snapshots():
+        previous = None
+        current = initial
+        heartbeat = time.monotonic()
+        while current is not None:
+            if current != previous:
+                yield 'event: snapshot\ndata: ' + json.dumps(current, ensure_ascii=False) + '\n\n'
+                previous = current
+                heartbeat = time.monotonic()
+            elif time.monotonic() - heartbeat >= 12:
+                yield ': keep-alive\n\n'
+                heartbeat = time.monotonic()
+            if current['status'] not in ('queued', 'running'):
+                return
+            await asyncio.sleep(.18)
+            current = await asyncio.to_thread(read)
+
+    return StreamingResponse(snapshots(), media_type='text/event-stream',
+                             headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
+
+
+@router.post('/{session_id}/analysis', status_code=202)
+def analyze_session(session_id: str, request: Request):
+    origin = request.headers.get('origin')
+    if origin:
+        # Vite and the API can listen on different local ports.
+        try:
+            url = urlsplit(origin)
+            allowed = (url.scheme in {'http', 'https'} and _loopback(url.hostname or '')
+                       and url.username is None and not (url.path or url.query or url.fragment))
+        except ValueError:
+            allowed = False
+        if not allowed:
+            raise HTTPException(403, 'Запрос разрешён только из локального журнала.')
+    if request.headers.get('content-type', '').partition(';')[0].strip() != 'application/json':
+        raise HTTPException(415, 'Для запуска анализа нужен запрос JSON.')
+    store = ReviewStore()
+    with store._connect() as connection:
+        status = call_analysis.request(connection, session_id)
+    if status == 'unavailable':
+        raise HTTPException(503, 'Для ИИ-разбора включите CIELINK_CALL_ANALYSIS и подключите ключ Polza AI.')
+    if status == 'not_found':
+        raise HTTPException(404, 'Звонок не найден.')
+    if status == 'active':
+        raise HTTPException(409, 'Разбор доступен после завершения звонка.')
+    if status == 'queued':
+        call_analysis.recover(store)
+    return {'status': status}
 
 
 @router.get('/{session_id}/tracks/{track_id}')

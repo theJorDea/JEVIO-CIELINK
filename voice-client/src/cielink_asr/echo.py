@@ -151,15 +151,15 @@ class _InterruptiblePlayback:
             if was_speaking:
                 self.events.put_nowait(("interrupted", None))
 
-    def render(self, outdata: Any, frames: int) -> None:
+    def render(self, outdata: Any, frames: int) -> bool:
         if not self._lock.acquire(blocking=False):
             outdata[:, 0] = 0
-            return
+            return False
         try:
             if self._rebuffering:
                 if self._awaiting_audio and self._frames.qsize() < self._rebuffer_frames:
                     outdata[:, 0] = 0
-                    return
+                    return False
                 self._rebuffering = False
             written = 0
             while written < frames:
@@ -190,6 +190,7 @@ class _InterruptiblePlayback:
                             self.events.put_nowait(("interrupted", None))
                         elif self._started_notified:
                             self.events.put_nowait(("ended", None))
+            return bool(written)
         finally:
             self._lock.release()
 
@@ -197,18 +198,21 @@ class _InterruptiblePlayback:
 class _VoiceBackend:
     """Synchronous client for the training stand's consultation WebSocket."""
 
-    def __init__(self, url: str, *, review_rate: int | None = None, tts_engine: str | None = None) -> None:
+    def __init__(self, url: str, *, review_rate: int | None = None, tts_engine: str | None = None,
+                 wait_cue: bool = False) -> None:
         _configure_console()
         from websockets.sync.client import connect
 
         self.capture = None
+        self._last_final_offset = -1
+        headers = {'X-Cielink-Wait-Cue': '1'} if wait_cue else {}
         if review_rate is not None:
             from socket import create_connection
             from .review_capture import ReviewCapture, local_target
             # Supplying our own numeric loopback socket forbids WebSocket redirects.
             sock = create_connection(local_target(url), timeout=10)
             try:
-                headers = {'X-Cielink-Record-Review': '1'}
+                headers['X-Cielink-Record-Review'] = '1'
                 if tts_engine:
                     headers['X-Cielink-TTS'] = tts_engine
                 self._connection = connect(url, sock=sock, open_timeout=10, proxy=None,
@@ -219,7 +223,8 @@ class _VoiceBackend:
                 raise
         else:
             local = urlsplit(url).hostname in {'127.0.0.1', 'localhost', '::1'}
-            self._connection = connect(url, open_timeout=10, proxy=None if local else True)
+            self._connection = connect(url, open_timeout=10, proxy=None if local else True,
+                                       **({'additional_headers': headers} if headers else {}))
             self._socket = self._connection.__enter__()
         self._started_at = time.monotonic()
         try:
@@ -240,13 +245,23 @@ class _VoiceBackend:
         message = {"type": event_type, "offset_ms": self.offset_ms(), **fields}
         self._socket.send(json.dumps(message, ensure_ascii=False))
 
-    def final(self, text: str) -> tuple[str, str, str]:
-        started = self.offset_ms()
+    def send_final(self, text: str) -> int:
+        offset = max(self.offset_ms(), getattr(self, '_last_final_offset', -1) + 1)
+        self._last_final_offset = offset
         print(f'[Запрос /ws/voice] {text}')
-        self.send("final", text=text)
+        self.send('final', text=text, offset_ms=offset)
+        return offset
+
+    def final(self, text: str) -> tuple[str, str, str]:
+        self.send_final(text)
+        return self.receive_reply()[1]
+
+    def receive_reply(self, on_progress=None):
         route = None
         while True:
             message = json.loads(self._socket.recv())
+            if message.get('type') == 'lookup_pending' and on_progress:
+                on_progress(message.get('input_offset_ms'))
             if message.get('type') == 'event' and message['event'].get('type') == 'reply_generated':
                 event = message['event']
                 route = event.get('route')
@@ -260,8 +275,9 @@ class _VoiceBackend:
             if message.get("type") == "reply":
                 if route := message.get('route') or route:
                     print(f'[route] {route}')
-                print(f'[Ответ сервера] {self.offset_ms() - started} мс')
-                return message["reply_id"], message["text"], message.get("action", "continue")
+                offset = message.get('input_offset_ms', self._last_final_offset)
+                print(f'[Ответ сервера] {self.offset_ms() - offset} мс')
+                return offset, (message["reply_id"], message["text"], message.get("action", "continue"))
             if message.get("type") == "error":
                 raise RuntimeError(message.get("message", "voice backend error"))
 
@@ -405,13 +421,18 @@ def _run_live_conversation(
     playback = _InterruptiblePlayback(np)
     echo_filter = _PlaybackEchoFilter(np)
     streaming_tts = hasattr(synthesizer, "stream")
+    from .wait_cue import PendingVoiceReply, WaitCue
+    cue = WaitCue.load(synthesizer, sample_rate) if voice_url else None
+    cue_header = {'wait_cue': True} if cue else {}
     barge_in_frames = 4 if streaming_tts else 6
     if record_review:
-        backend = _VoiceBackend(voice_url, review_rate=sample_rate, **({'tts_engine': tts_engine} if tts_engine else {}))
+        backend = _VoiceBackend(voice_url, review_rate=sample_rate, **cue_header,
+                                **({'tts_engine': tts_engine} if tts_engine else {}))
         capture = backend.capture
     else:
-        backend = _VoiceBackend(voice_url) if voice_url else None
+        backend = _VoiceBackend(voice_url, **cue_header) if voice_url else None
         capture = None
+    remote_turn = PendingVoiceReply(backend, cue) if backend and cue else None
     active_reply_id: str | None = None
     hangup_after_reply = False
     history: list[dict[str, str]] = []
@@ -440,7 +461,12 @@ def _run_live_conversation(
         offset = backend.offset_ms() if capture and capture.offsets is None else 0
         if status:
             audio_warnings.append(status)
-        playback.render(outdata, frames)
+        main_audio = playback.render(outdata, frames)
+        if cue and cue.playing:
+            if main_audio:
+                cue.stop()  # The substantive reply always gets the first available device frame.
+            else:
+                cue.render(outdata)
         try:
             input_frames.put_nowait((time.monotonic(), indata[:, 0].copy(), outdata[:, 0].copy()))
         except queue.Full:
@@ -475,7 +501,7 @@ def _run_live_conversation(
                             return
                         pending = np.concatenate((pending, chunk))
                         ready = len(pending) // frame_samples * frame_samples
-                        minimum = frame_samples if buffered else 7 * frame_samples
+                        minimum = frame_samples if buffered else 4 * frame_samples
                         if ready < minimum:
                             continue
                         playback.append_stream(cancel, pending[:ready], frame_samples)
@@ -600,13 +626,22 @@ def _run_live_conversation(
                 is_speech = float(np.sqrt(np.mean(np.square(frame)))) >= current_threshold
 
                 if not active:
+                    if remote_turn and not is_speech and not onset_frames and (ready := remote_turn.poll()):
+                        (active_reply_id, reply, action), speech_end = ready
+                        hangup_after_reply = action == 'hangup'
+                        print(f'Assistant: {reply}')
+                        queue_speech(reply, speech_end)
                     if not is_speech:
                         onset_frames.clear()
                         continue
                     onset_frames.append(frame)
-                    playing = playback.speaking.is_set()
+                    playing = playback.speaking.is_set() or (cue is not None and cue.playing)
                     if len(onset_frames) < (barge_in_frames if playing else 3):
                         continue
+                    if cue:
+                        # A cough can open VAD and produce no transcript. Mute the cue
+                        # immediately, but only a new final may supersede a pending reply.
+                        cue.stop()
                     if playing:
                         playback.interrupt()
                         hangup_after_reply = False
@@ -663,6 +698,9 @@ def _run_live_conversation(
                 print(f'[Конец реплики] порог {pause_ms} мс, пауза {silence_frames * frame_ms} мс, '
                       f'завершение ASR {round((time.monotonic() - asr_started) * 1000)} мс')
                 if backend:
+                    if remote_turn:
+                        remote_turn.submit(transcript, last_speech_at)
+                        continue
                     backend_result = backend.final(transcript)
                     if len(backend_result) == 2:
                         active_reply_id, reply = backend_result
@@ -708,6 +746,8 @@ def _run_live_conversation(
                     print(f"Assistant: {reply}")
                 queue_speech(reply, last_speech_at)
     finally:
+        if remote_turn:
+            remote_turn.close()
         playback.interrupt()
         try:
             if capture:
@@ -731,8 +771,8 @@ def main() -> int:
     parser.add_argument("--context-ms", type=int, choices=(160, 320, 640), default=320)
     parser.add_argument("--device", help="Torch device, such as cpu or cuda")
     parser.add_argument(
-        "--tts-engine", choices=("omnivoice", "qwen", "kokoro", "silero", "eleven-v4-turbo"), default="omnivoice",
-        help="speech synthesis engine",
+        "--tts-engine", choices=("omnivoice", "qwen", "kokoro", "silero", "eleven-v4-turbo", "eleven-flash-v2.5"),
+        help="speech synthesis engine (default: ElevenLabs v4 Turbo for the live stand, OmniVoice otherwise)",
     )
     parser.add_argument("--speaker", help="Kokoro, Silero or Qwen speaker name, or ElevenLabs voice ID")
     parser.add_argument(
@@ -770,6 +810,8 @@ def main() -> int:
     parser.add_argument('--no-tts-fallback', action='store_true',
                         help='keep the selected TTS provider for comparable live tests')
     args = parser.parse_args()
+    if args.tts_engine is None:
+        args.tts_engine = "eleven-v4-turbo" if args.live and not args.standalone else "omnivoice"
     if args.record_review and (not args.live or args.standalone):
         parser.error('--record-review requires --live without --standalone')
     if args.silence_ms <= 0:
@@ -804,9 +846,9 @@ def main() -> int:
         return 2
 
     fallback_tts = None
-    if args.tts_engine == "eleven-v4-turbo":
+    if args.tts_engine.startswith("eleven-"):
         try:
-            synthesizer = ElevenTurboTTS(speaker=args.speaker)
+            synthesizer = ElevenTurboTTS(speaker=args.speaker, model=args.tts_engine)
         except ValueError as exc:
             parser.error(str(exc))
         if args.live and not args.no_tts_fallback:
@@ -819,6 +861,13 @@ def main() -> int:
     source_rate = int(input_device["default_samplerate"])
     target_rate = 16_000
     engine = GigaAMEngine(future_context_ms=args.context_ms, device=args.device)
+    if args.live:
+        warmup_started = time.monotonic()
+        warmup = engine.new_session()
+        warmup.feed(torch.zeros(target_rate, dtype=torch.float32))
+        warmup.finish()
+        del warmup
+        print(f'[Прогрев ASR] {round((time.monotonic() - warmup_started) * 1000)} мс')
     if args.tts_engine == "omnivoice":
         synthesizer = OmniVoiceTTS(
             device=args.device or "cuda",
@@ -838,7 +887,7 @@ def main() -> int:
         speaker = args.speaker or "baya"
         synthesizer = SileroTTS.from_cache(speaker=speaker) or SileroTTS(speaker=speaker)
     try:
-        llm = ChatClient.from_env()
+        llm = None if args.voice_url else ChatClient.from_env()
     except ValueError as exc:
         print(f"LLM configuration error: {exc}", file=sys.stderr)
         return 2
@@ -877,12 +926,16 @@ def main() -> int:
                     fallback_tts=fallback_tts,
                     tts_engine=args.tts_engine,
                 )
+                return 0
             except (KeyboardInterrupt, EOFError):
                 print()
                 return 0
             except Exception as exc:
                 print(f"Test failed: {exc}", file=sys.stderr)
                 return 1
+            finally:
+                if args.tts_engine.startswith("eleven-"):
+                    synthesizer.close()
 
         if not args.live:
             command = input("\nReady> ").strip().lower()

@@ -10,6 +10,11 @@ from .domain import NoOffer, Offer, Offers, PricePeriod, QuoteRequest, QuoteResu
 FIXTURES = Path(__file__).resolve().parent.parent / 'fixtures'
 
 
+GAMING = 'Онлайн-игры'
+DUAL_CALLS = 'Одновременные видеозвонки'
+REMOTE_WORK = 'Двое работают из дома'
+
+
 class FixtureQuoteAdapter:
     def __init__(self, demo_store=None):
         self.demo_store = demo_store if demo_store is not None else DemoAddressStore()
@@ -71,6 +76,7 @@ class FixtureQuoteAdapter:
             return 'нужно уточнить платёж и обязательные доплаты'
         if request.budget_today is not None and advance + sum(charges.values()) > request.budget_today:
             return 'превышен бюджет при подключении'
-        if any(n.casefold() not in ('интернет', 'домашний интернет') for n in request.needs):
+        if any(n.casefold() not in ('интернет', 'домашний интернет', DUAL_CALLS.casefold(), REMOTE_WORK.casefold(), GAMING.casefold())
+               for n in request.needs):
             return 'нужно уточнить запрошенные услуги'
         return None

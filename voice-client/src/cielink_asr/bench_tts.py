@@ -8,7 +8,7 @@ from threading import Event
 from time import perf_counter
 
 from .env import load_project_env
-from .tts import ElevenTurboTTS, SileroTTS
+from .tts import ELEVEN_MODELS, ElevenTurboTTS, SileroTTS
 
 TEXTS = (
     'Здравствуйте! Назовите улицу и номер дома, чтобы я проверил подключение.',
@@ -54,7 +54,7 @@ def benchmark(tts, runs):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--engine', action='append', choices=('silero', 'eleven-v4-turbo'))
+    parser.add_argument('--engine', action='append', choices=('silero', *ELEVEN_MODELS))
     parser.add_argument('--runs', type=int, default=5, help='iterations over each of the three phrases after warm-up')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args(argv)
@@ -65,13 +65,14 @@ def main(argv=None):
     results = {}
     for engine in dict.fromkeys(engines):
         start = perf_counter()
+        tts = None
         try:
             if engine == 'silero':
                 tts = SileroTTS.from_cache(sample_rate=24_000)
                 if tts is None:
                     raise RuntimeError('Silero V5 was not found in the local Torch cache')
             else:
-                tts = ElevenTurboTTS()
+                tts = ElevenTurboTTS(model=engine)
             load_ms = round((perf_counter() - start) * 1000, 2)
             results[engine] = {
                 'status': 'ok', 'load_ms': load_ms, 'sample_rate': tts.sample_rate, **benchmark(tts, args.runs),
@@ -80,6 +81,9 @@ def main(argv=None):
             # No credentials or request bodies in the report or stdout.
             message = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
             results[engine] = {'status': 'unavailable', 'reason': message}
+        finally:
+            if isinstance(tts, ElevenTurboTTS):
+                tts.close()
     report = json.dumps(results, ensure_ascii=False, indent=2)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

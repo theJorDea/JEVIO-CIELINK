@@ -1,8 +1,9 @@
-"""Local browser bridge. No external model or synthetic CRM side effects."""
+"""Local browser bridge for the voice training stand."""
 import asyncio
 from copy import copy
 import json
 import re
+from .call_analysis import _SENSITIVE
 from .consent import ConfirmedDialogue
 from .crm import OperationStore
 from . import review_recording
@@ -22,7 +23,9 @@ from fastapi.responses import FileResponse
 from pydantic import Field, NonNegativeInt, TypeAdapter, ValidationError
 
 from .domain import Contract, SessionContext, SessionState, PartialInput, FinalInput, handle_input
+from .live_advisor import AdvisorSession
 from .voice_llm import VoiceLLM, VoiceLLMError
+from .trial_funnel import phrase_for
 
 STATIC = Path(__file__).with_name('static')
 router = APIRouter()
@@ -39,16 +42,44 @@ _OUT_OF_SCOPE_REGION = re.compile(
 )
 
 
+_REPEAT = re.compile(
+    r'(?:(?:а|ой|oh|sorry|извините|простите|(?:я )?(?:вас )?перебил[аи]?|'
+    r'(?:я )?не (?:расслышал[аи]?|услышал[аи]?)) )*'
+    r'(?:(?:(?:можно|можете) )?повтори(?:те|ть)?(?: (?:это|еще раз|что вы сказали))?'
+    r'|можно еще раз'
+    r'|(?:что|че) еще раз|что вы (?:только что )?сказали|скажите еще раз|еще раз)'
+    r'(?: пожалуйста)?'
+)
+
+
+_OFFER_QUESTION = re.compile(r'\?|\b(?:подскаж\w*|интересу\w*|узнать|объясн\w*|почему|сколько|како\w*)\b', re.I)
+_OFFER_FACTS = {
+    'speed': 'Какая скорость?',
+    'recurring': 'Какой тариф?',
+    'after_promo': 'Сколько после акции?',
+    'upfront': 'Сколько всего при подключении?',
+}
+
+
+def _repeat_request(text, interrupted):
+    phrase = phrase_for(text)
+    return _REPEAT.fullmatch(phrase) or (interrupted and phrase in {'а', 'что', 'че'})
+
+
+def _safe_conversation_text(text):
+    return bool(text and not _SENSITIVE.search(text) and not re.search(r'\d|\bsk_', text, re.I))
+
+
 class VoiceConfig(Contract):
     stt: Literal['browser', 'text']
     tts: Literal['browser', 'text']
-    llm: Literal['rules', 'ollama', 'openai-compatible', 'none']
+    llm: Literal['rules', 'ollama', 'openai-compatible', 'polza', 'none']
     mode: Literal['sequential', 'early', 'speculative']
 
     @classmethod
     def load(cls):
         return cls(stt=os.getenv('CIELINK_STT', 'browser'), tts=os.getenv('CIELINK_TTS', 'browser'),
-                   llm=os.getenv('CIELINK_LLM_PROVIDER', os.getenv('CIELINK_LLM', 'rules')),
+                   llm=VoiceLLM.configured_provider(),
                    mode=os.getenv('CIELINK_READ_MODE', 'speculative'))
 
 
@@ -82,6 +113,8 @@ class _VoiceConsultation(Consultation):
         super().__init__(*args, **kwargs)
         self.voice_llm = VoiceLLM.from_env()
         self.voice_history: list[dict[str, str]] = []
+        self.allow_freeform = True
+        self.allow_offer_question = True
         self.hangup_requested = False
 
     async def _resolve(self, phrase):
@@ -94,6 +127,7 @@ class _VoiceConsultation(Consultation):
 
     async def respond(self, state, text):
         self.read_only = True
+        self.needs_rephrase = False
         self.proposed_action = None
         body, social = split_social(text)
         if social:
@@ -114,59 +148,86 @@ class _VoiceConsultation(Consultation):
         self.route = local_route(text)
         if payment_request(text):
             return payment_answer(text)
-        if educational := await explanation(text):
+        if educational := await explanation(text, on_comparison=getattr(self, 'on_comparison', None)):
             answer, self.route = educational
             return answer
         answer = await super().respond(state, text)
         if 'equipment' in self.lookup_trace or (self.discussing_equipment and self.proposed_action == 'handoff'):
             self.route = 'local:equipment'
-        if self._can_use_freeform(answer):
+        if (self.needs_rephrase and state.address and state.active_offer and self.voice_llm
+                and self.allow_offer_question and _OFFER_QUESTION.search(text) and _safe_conversation_text(text)):
+            # Resolve an unfamiliar question about terms to a server-owned fact. There
+            # are no model-selectable transitions for consent, coverage or mutations.
+            timeout = min(self.voice_llm.timeout, 1.4)
             try:
-                answer = await asyncio.to_thread(
-                    self.voice_llm.respond,
-                    text,
-                    context=self._voice_context(state),
-                    history=self.voice_history,
-                )
-                self.route = 'llm:conversation'
-            except VoiceLLMError:
+                topic = await asyncio.wait_for(
+                    asyncio.to_thread(self.voice_llm.offer_topic, text, timeout=timeout), timeout)
+                if canonical_question := _OFFER_FACTS.get(topic):
+                    answer = await super().respond(state, canonical_question)
+                    self.route = 'llm:offer_topic'
+            except (VoiceLLMError, TimeoutError):
                 pass
-        self.voice_history.extend([{'role': 'user', 'content': text}, {'role': 'assistant', 'content': answer}])
-        del self.voice_history[:-8]
+        elif self._can_use_freeform(state, answer) and _safe_conversation_text(text):
+            try:
+                candidate = await asyncio.wait_for(
+                    asyncio.to_thread(self.voice_llm.respond, text,
+                                      context=self._voice_context(state), history=self.voice_history),
+                    timeout=getattr(self.voice_llm, 'timeout', 2.0),
+                )
+                if VoiceLLM.valid_social_reply(candidate):
+                    answer = candidate
+                    self.needs_rephrase = False
+                    self.route = 'llm:conversation'
+            except (VoiceLLMError, TimeoutError):
+                pass
         return answer
 
-    def _can_use_freeform(self, answer: str) -> bool:
-        if not self.voice_llm or self.proposed_action or self.lookup_trace:
-            return False
-        return answer in {
-            'Не совсем понял вопрос. Можете сказать чуть иначе?',
-            'Не совсем понял. Повторите, пожалуйста.',
-            'Вы хотите подключить интернет или у вас вопрос по уже подключённому?',
-            'Подскажу. По какому адресу вы хотите подключить интернет?',
-            'Что хотите узнать по этому адресу — цену, скорость или условия подключения?',
-        }
+    def _can_use_freeform(self, state, answer: str) -> bool:
+        in_consultation = (state.address or state.pending_clarification or self.connection_requested
+                           or self.pending_street or self.pending_house or self.discussing_equipment
+                           or self.presented_tariffs or self.unresolved_address)
+        return bool(self.voice_llm and self.allow_freeform and not in_consultation
+                    and not self.proposed_action and not self.lookup_trace
+                    and (self.needs_rephrase or answer == 'Подскажу. По какому адресу вы хотите подключить интернет?'))
 
     def _voice_context(self, state) -> str:
+        if state.address:
+            stage = 'адрес уже записан, обсуждаем подключение'
+        elif self.pending_street:
+            stage = 'улица уже известна, нужен номер дома'
+        elif self.pending_house:
+            stage = 'номер дома уже известен, нужна улица'
+        else:
+            stage = 'выясняем, с чем помочь'
         return (
-            f'адрес={self.describe(state.address) if state.address else "не найден"}; '
-            f'предложение={"есть" if state.active_offer else "нет"}; '
-            f'тип канала={state.context.channel}'
+            f'Этап: {stage}. Проверенные условия подключения {"есть" if state.active_offer else "ещё не получены"}.'
         )
 
 
-async def _routed_turn(dialogue, rules, state, text):
+async def _routed_turn(dialogue, rules, state, text, *, previous, interrupted):
     # Keep proposal invalidation, delivery and transaction semantics owned by
     # ConfirmedDialogue. A branch which never enters consultation is local CRM.
     rules.hangup_requested = False
+    rules.allow_freeform = not (dialogue.proposal or dialogue.receipt)
+    rules.allow_offer_question = not (dialogue.receipt or (dialogue.proposal and dialogue.proposal.collecting_phone))
+    if previous and _repeat_request(text, interrupted):
+        rules.route = 'local:repeat'
+        return dialogue.repeat(previous), rules.route
     body, social = split_social(text)
     if social == 'local:farewell':
         rules.route = social
         rules.hangup_requested = True
         dialogue.proposal = None
-        answer = await dialogue.respond(state, text)
+        answer = await (dialogue.respond(state, text) if dialogue.receipt else rules.respond(state, text))
         return answer, rules.route
+    if dialogue.is_farewell(text):
+        rules.route = 'local:farewell'
+        rules.hangup_requested = True
+        return await dialogue.respond(state, text), rules.route
     rules.route = 'local:crm'
     answer = await dialogue.respond(state, text if social else body)
+    if dialogue.farewell or (dialogue.receipt and dialogue.finished):
+        rules.hangup_requested = True
     return answer, rules.route
 
 
@@ -189,17 +250,32 @@ async def voice_socket(ws: WebSocket):
         dsn = 'sqlite:///local-data/crm.sqlite3'
     store = await asyncio.to_thread(OperationStore, dsn)
     rules = _VoiceConsultation(FixtureQuoteAdapter(), config.mode)
+    comparing = False
+    async def comparison_started():
+        nonlocal comparing
+        comparing = True
+        if ws.headers.get('x-cielink-wait-cue') == '1':
+            await ws.send_json({'type': 'lookup_pending', 'input_offset_ms': reply_offset})
+    rules.on_comparison = comparison_started
+    if rules.voice_llm is None and config.llm not in {'none', 'rules'}:
+        config.llm = 'rules'
     consultation = ConfirmedDialogue(rules, store)
+    provider = getattr(ws.app.state, 'live_advisor', None)
+    advisor = AdvisorSession(provider) if provider else None
     active_reply = None
     started = False
     spoken_text = None
+    interrupted = False
     spoken_offer = None
-    async def record(kind, offset, text=None):
-        await asyncio.to_thread(review.append_event, sid, kind, offset, text)
+    price_evidence = ('offer_verified', None)
+    async def record(kind, offset, text=None, **metrics):
+        await asyncio.to_thread(review.append_event, sid, kind, offset, text, **metrics)
     seq = 0
     incoming = asyncio.create_task(ws.receive_text())
     pending = None
     partial_work = False
+    before_turn = None
+    turn_text = superseded_text = None
     retired = set()
 
     def forget(task):
@@ -208,18 +284,22 @@ async def voice_socket(ws: WebSocket):
             task.exception()  # detached, superseded work must never publish
 
     async def publish():
-        nonlocal pending, active_reply, started, spoken_offer, spoken_text, seq
+        nonlocal pending, active_reply, started, spoken_offer, spoken_text, seq, interrupted, price_evidence
         text, route = pending.result()
+        decision_ms = round(1000 * (asyncio.get_running_loop().time() - decision_started))
         pending = None
         action = 'hangup' if rules.hangup_requested else 'continue'
         active_reply, started = uuid4().hex, False
         spoken_text = text
+        interrupted = False
         spoken_offer = state.active_offer.model_dump(mode='json') if state.active_offer else None
+        price_evidence = rules.price_evidence(text, spoken_offer)
         # No disk I/O between the actor's freshness check and the first send.
         seq += 1
         await ws.send_json({'type': 'event', 'event': {'type': 'reply_generated', 'sequence': seq,
                             'session_id': sid, 'reply_id': active_reply, 'offset_ms': reply_offset,
-                            'text': text, 'route': route, 'reads': list(rules.reads.trace), 'context': {
+                            'text': text, 'route': route, 'decision_ms': decision_ms,
+                            'reads': list(rules.reads.trace), 'context': {
                                 'house_id': state.address.house_id if state.address else None,
                                 'monthly_budget': str(state.monthly_budget) if state.monthly_budget is not None else None,
                                 'needs': list(state.needs)}, 'lookups': rules.lookup_trace,
@@ -231,12 +311,37 @@ async def voice_socket(ws: WebSocket):
         if action == 'hangup':
             reply_payload['action'] = action
         await ws.send_json(reply_payload)
+        if not private_turn and _safe_conversation_text(state.final_text) and _safe_conversation_text(text):
+            rules.voice_history = (rules.voice_history + [
+                {'role': 'user', 'content': state.final_text},
+                {'role': 'assistant', 'content': text},
+            ])[-8:]
         with CancelScope(shield=True):
-            await record('reply_generated', reply_offset, text)
+            await record('reply_generated', reply_offset, text, route=route, decision_ms=decision_ms)
+        if (advisor and not private_turn and rules.read_only and not consultation.proposal
+                and not consultation.receipt and not consultation.finished and action == 'continue'
+                and not incoming.done() and not payment_request(state.final_text)):
+            lookup = rules.lookup_trace.get('address', {})
+            missing = []
+            if rules.pending_street:
+                missing.append('house')
+            if rules.pending_house:
+                missing.append('street')
+            if state.pending_clarification or lookup.get('result', {}).get('status') == 'needs_clarification':
+                missing.append('building')
+            reason = ('address_ambiguity' if missing and lookup else
+                      'unclear_intent' if rules.needs_rephrase or route == 'llm:conversation' else None)
+            local_reply = ('Уточнение адреса' if reason == 'address_ambiguity' else
+                           'Ответ основной модели на общий вопрос' if route == 'llm:conversation' else
+                           text if reason else None)
+            advisor.observe(revision=state.revisions['transcript'], address_revision=state.revisions.get('address', 0),
+                            offset=reply_offset, text=state.final_text, reason=reason, missing=missing,
+                            local_reply=local_reply, protect=bool(lookup or missing),
+                            is_current=lambda: not incoming.done())
 
     try:
         await ws.send_json({'type': 'ready', 'session_id': sid, 'config': config.model_dump(),
-                            'greeting': 'Здравствуйте! Я помогу проверить адрес и подобрать домашний интернет. Чем могу помочь?',
+                            'greeting': 'Здравствуйте! С радостью помогу подобрать домашний интернет. Что вас интересует?',
                             **review_recording.ready_fields(ws, sid, review)})
         while True:
             if pending is not None:
@@ -263,9 +368,14 @@ async def voice_socket(ws: WebSocket):
                         continue
                     if inp.type == 'text_displayed' and config.tts != 'text':
                         continue
+                    if inp.type == 'playback_interrupted':
+                        interrupted = True
+                        if advisor:
+                            advisor.invalidate('interruption')
                     if inp.type in ('playback_ended', 'text_displayed'):
-                        consultation.delivered()
-                        await record('offer_verified', inp.offset_ms, json.dumps(spoken_offer, ensure_ascii=False))
+                        consultation.delivered(spoken_text)
+                        kind, snapshot = price_evidence
+                        await record(kind, inp.offset_ms, json.dumps(snapshot, ensure_ascii=False))
                     started = inp.type == 'playback_started'
                     if not started:
                         active_reply = None
@@ -279,6 +389,10 @@ async def voice_socket(ws: WebSocket):
             except (ValidationError, ValueError):
                 await ws.send_json({'type': 'error', 'message': 'Некорректное событие или время реплики.'})
                 continue
+            if advisor:
+                advisor.invalidate('new_input')
+            if active_reply and started:
+                interrupted = True  # The transcript can beat the player's interrupt callback.
             active_reply, started = None, False  # reject callbacks immediately on barge-in
             if pending is not None:
                 # Keep parsed address/base/budgets, not unpublished products of
@@ -288,14 +402,30 @@ async def voice_socket(ws: WebSocket):
                 rules = copy(old_rules)
                 old_rules.obsolete = True
                 rules.prepared = None
-                rules.reads.invalidate()
-                if partial_work:
-                    consultation.consultation = rules  # partials never alter consent
+                if comparing and not partial_work:
+                    # The external explanation touched no address, quote or CRM data.
+                    # Reattach the pre-turn proposal while the old coroutine unwinds.
+                    consultation = before_turn
+                    consultation.consultation = rules
+                    if consultation.proposal and consultation.proposal.collecting_phone:
+                        # A yes after a different question cannot verify the contact.
+                        consultation.proposal.delivered = False
                 else:
-                    result.state.active_offer = None
-                    rules.coverage_status = rules.proposed_action = None
-                    consultation = ConfirmedDialogue(rules, store)
-                    spoken_offer = None
+                    rules.reads.invalidate()
+                    if partial_work:
+                        consultation.consultation = rules  # partials never alter consent
+                    else:
+                        result.state.active_offer = None
+                        rules.coverage_status = rules.proposed_action = None
+                        receipt = consultation.receipt
+                        consultation = ConfirmedDialogue(rules, store)
+                        consultation.receipt = receipt
+                if not partial_work:
+                    superseded_text = turn_text
+                    spoken_text = None
+                    if not comparing:
+                        spoken_offer = None
+                comparing = False
                 retired.add(pending)
                 pending.add_done_callback(forget)
                 pending.cancel()
@@ -309,13 +439,24 @@ async def voice_socket(ws: WebSocket):
                 pending = asyncio.create_task(rules.partial(state, inp.text))
             if isinstance(inp, FinalInput):
                 partial_work = False
+                comparing = False
+                before_turn = copy(consultation)
+                before_turn.proposal = copy(consultation.proposal)
                 reply_offset = inp.offset_ms
+                private_turn = bool(consultation.proposal and consultation.proposal.collecting_phone)
                 rules.read_only = False
                 rules.lookup_trace = {}
-                pending = asyncio.create_task(_routed_turn(consultation, rules, state, inp.text))
+                turn_text = superseded_text if superseded_text and _repeat_request(inp.text, interrupted) else inp.text
+                superseded_text = None
+                decision_started = asyncio.get_running_loop().time()
+                pending = asyncio.create_task(_routed_turn(
+                    consultation, rules, state, turn_text, previous=spoken_text, interrupted=interrupted,
+                ))
     except WebSocketDisconnect:
         return
     finally:
+        if advisor:
+            advisor.invalidate('disconnect')
         review_recording.revoke(ws, sid)
         # The ASGI host may cancel the socket scope immediately on disconnect.
         # Persist the terminal state before draining cancellable speculative reads.
@@ -332,12 +473,14 @@ async def voice_socket(ws: WebSocket):
                     await asyncio.gather(pending, return_exceptions=True)
             receipt = asdict(consultation.receipt) if consultation.receipt else None
             outcome = receipt['operation_type'] if receipt else (
-                'no_action' if consultation.finished or rules.hangup_requested else 'disconnected'
+                'no_action' if consultation.no_action or rules.hangup_requested else 'disconnected'
             )
             await asyncio.to_thread(review.finish_session, sid, outcome, receipt=receipt,
                                     offer=spoken_offer, coverage_status=rules.coverage_status,
+                                    phone=consultation.masked_phone,
                                     address=(rules.describe(state.address) if state.address
-                                             else rules.unresolved_address))
+                                             else rules.unresolved_address),
+                                    advisor_events=advisor.events if advisor else ())
             await rules.reads.close()
             if retired:
                 await asyncio.gather(*retired, return_exceptions=True)

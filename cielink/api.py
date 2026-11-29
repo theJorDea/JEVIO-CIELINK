@@ -24,10 +24,11 @@ _load_env()
 def create_app() -> FastAPI:
     if os.getenv("CIELINK_MODE", "training") != "training":
         raise ValueError("Only CIELINK_MODE=training is implemented")
-    app = FastAPI(title="CIELINK", version="0.1.0")
 
+    from .live_advisor import advisor_lifespan
     from .voice import router as voice_router
     from .review import router as review_router
+    app = FastAPI(title="CIELINK", version="0.1.0", lifespan=advisor_lifespan)
     app.include_router(voice_router)
     app.include_router(review_router)
 

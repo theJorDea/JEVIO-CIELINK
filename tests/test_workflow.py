@@ -49,3 +49,45 @@ def test_farewell_after_address_creates_follow_up_task():
 
     assert [task['id'] for task in result['tasks']] == ['follow-up-lead']
     assert result['tasks'][0]['kind'] == 'follow_up'
+
+def test_post_call_checks_latest_address_and_contact_without_editing_receipt(tmp_path):
+    from cielink.review import ReviewStore
+
+    store = ReviewStore(tmp_path / 'review.sqlite3')
+    sid = store.start_session('application-review-test')
+    for offset, kind, text in (
+        (400, 'final', 'Улица Пушкина, дом 1, корпус 3.'),
+        (700, 'final', 'Нет, корпус 5.'),
+        (900, 'playback_ended', 'На какой номер специалист может вам позвонить?'),
+        (1050, 'final', '8 900 000 12 34'),
+        (1300, 'playback_ended', 'Номер заканчивается на 1, 2, 3, 4. Всё верно?'),
+        (1450, 'final', 'Ой, точнее, 72 15.'),
+    ):
+        store.append_event(sid, kind, offset, text)
+    receipt = {'receipt_id': 'training-receipt', 'session_id': sid, 'operation_type': 'order',
+               'confirmed_terms': {'phone': '79000001234'}}
+    store.finish_session(sid, 'order', address='Улица Пушкина, дом 1, корпус 3',
+                         phone='+7 ••• ••• 12 34', receipt=receipt)
+    detail = ReviewStore(store.db).detail(sid)
+    fields = {field['field']: field for field in detail['application_review']['fields']}
+    assert detail['receipt'] == receipt
+    assert fields['address']['status'] == 'mismatch' and fields['address']['offset_ms'] == 700
+    assert fields['address']['heard'].endswith('корпус 5')
+    assert fields['phone']['status'] == 'mismatch' and fields['phone']['heard'] == '•• 7215'
+    assert detail['workflow']['tasks'][0]['id'] == 'application-review'
+
+
+def test_verified_contact_and_address_do_not_create_follow_up(tmp_path):
+    from cielink.review import ReviewStore
+
+    store = ReviewStore(tmp_path / 'review.sqlite3')
+    sid = store.start_session('application-checked')
+    store.append_event(sid, 'final', 1, 'Улица Пушкина, дом 3.')
+    store.append_event(sid, 'text_displayed', 2, 'Назовите номер телефона.')
+    store.append_event(sid, 'final', 3, '8 900 000 12 34')
+    store.finish_session(sid, 'order', address='Улица Пушкина, дом 3', phone='+7 ••• ••• 12 34',
+                         receipt={'receipt_id': 'receipt', 'session_id': sid, 'operation_type': 'order',
+                                  'confirmed_terms': {'phone': '79000001234'}})
+    detail = store.detail(sid)
+    assert detail['application_review']['status'] == 'checked'
+    assert detail['workflow']['tasks'] == []

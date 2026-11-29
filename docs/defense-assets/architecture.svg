@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1460" height="650" viewBox="0 0 1460 650" role="img" aria-labelledby="title desc">
+  <title id="title">Архитектура голосового консультанта CIELINK</title>
+  <desc id="desc">Локальное распознавание GigaAM передаёт финальную реплику серверу. Сервер проверяет условия дома, выбирает следующий шаг и отправляет текст в ElevenLabs. После доставленных условий и согласия клиента CRM возвращает квитанцию. Дашборд связывает запись, расшифровку и результат.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.4" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1 L9 5 L1 9" fill="none" stroke="#316571" stroke-width="1.6" stroke-linejoin="round"/></marker>
+    <style>
+      text{font-family:'Segoe UI',Arial,sans-serif;fill:#152a39}
+      .h{font-weight:650;font-size:39px}.title{font-size:29px;font-weight:650}.small{font-size:22px;fill:#435666}
+      .service{font-size:25px;font-weight:650}.wire{stroke:#316571;stroke-width:3;fill:none;marker-end:url(#arrow)}
+      .label{font-size:18px;fill:#315a64}.node{fill:white;stroke:#aebbca;stroke-width:1.8}
+    </style>
+  </defs>
+  <rect width="1460" height="650" fill="#ffffff"/>
+  <text x="44" y="66" class="h">Как устроен голосовой звонок</text>
+  <path d="M44 94H1416" stroke="#d4dde3" stroke-width="2"/>
+
+  <rect class="node" x="44" y="154" width="335" height="140" rx="14"/>
+  <text x="67" y="198" class="title">Речь клиента</text>
+  <text x="67" y="235" class="small">GigaAM v4 RNN-T</text>
+  <text x="67" y="266" class="small">распознаёт речь локально</text>
+
+  <path class="wire" d="M381 223H527"/>
+  <text x="454" y="183" class="label" text-anchor="middle">Финал фразы</text>
+  <text x="454" y="206" class="label" text-anchor="middle">WebSocket</text>
+
+  <rect x="537" y="154" width="382" height="140" rx="14" fill="#e8f3f2" stroke="#418076" stroke-width="2.1"/>
+  <text x="561" y="198" class="title">Сервер диалога</text>
+  <text x="561" y="235" class="small">Хранит адрес, выбор тарифа</text>
+  <text x="561" y="266" class="small">и состояние согласия</text>
+
+  <path class="wire" d="M921 223H1071"/>
+  <text x="998" y="204" class="label" text-anchor="middle">Текст ответа</text>
+
+  <rect class="node" x="1081" y="154" width="335" height="140" rx="14"/>
+  <text x="1104" y="198" class="title">Голос агента</text>
+  <text x="1104" y="235" class="small">ElevenLabs v4 Turbo</text>
+  <text x="1104" y="266" class="small">озвучивает ответ потоком</text>
+
+  <path class="wire" d="M594 298V352H211V416" marker-start="url(#arrow)"/>
+  <text x="394" y="340" class="label" text-anchor="middle">Проверка дома</text>
+  <path class="wire" d="M727 298V416"/>
+  <text x="742" y="367" class="label">После согласия</text>
+  <path class="wire" d="M1248 298V416"/>
+  <text x="1261" y="349" class="label">Запись</text>
+  <text x="1261" y="372" class="label">и события</text>
+
+  <rect class="node" x="44" y="426" width="335" height="112" rx="14"/>
+  <text x="67" y="467" class="service">Покрытие и каталог</text>
+  <text x="67" y="504" class="small">Условия конкретного дома</text>
+  <rect class="node" x="537" y="426" width="382" height="112" rx="14"/>
+  <text x="561" y="467" class="service">Учебная CRM</text>
+  <text x="561" y="504" class="small">Заявка или запрос проверки</text>
+  <path class="wire" d="M921 483H1071"/>
+  <text x="997" y="463" class="label" text-anchor="middle">Квитанция</text>
+  <rect class="node" x="1081" y="426" width="335" height="112" rx="14"/>
+  <text x="1104" y="467" class="service">Дашборд</text>
+  <text x="1104" y="504" class="small">Аудио, реплики и сверка</text>
+
+  <path d="M44 570H1416" stroke="#d4dde3" stroke-width="2"/>
+  <text x="44" y="610" class="small">В тесте WebSocket сервер также умеет начинать чтение покрытия по двум совпавшим гипотезам дома.</text>
+</svg>

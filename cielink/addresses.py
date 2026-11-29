@@ -32,9 +32,13 @@ for row in _ROWS:
 # disappear while we search for a familiar house number.
 _CITY = re.compile(r"^(?:город\s+|г\.\s*)?(?:санкт[- ]петербург|спб)\s+")
 _STREET = re.compile(r'^(?:' + '|'.join(map(re.escape, sorted(_ALIASES, key=len, reverse=True))) + r')(?=\s|$)')
-_WORDS = dict(zip(('один', 'двенадцать', 'восемнадцать', 'двадцать', 'двадцать один', 'двадцать два', 'двадцать три',
-                   'двадцать четыре', 'двадцать пять', 'двадцать шесть', 'двадцать семь', 'двадцать восемь',
-                   'двадцать девять'), ('1', '12', '18', *map(str, range(20, 30)))))
+_UNITS = 'один два три четыре пять шесть семь восемь девять'.split()
+_TEENS = 'десять одиннадцать двенадцать тринадцать четырнадцать пятнадцать шестнадцать семнадцать восемнадцать девятнадцать'.split()
+_WORDS = {word: str(n) for n, word in enumerate(_UNITS + _TEENS, 1)}
+for tens, name in enumerate('двадцать тридцать сорок пятьдесят шестьдесят семьдесят восемьдесят девяносто'.split(), 2):
+    _WORDS[name] = str(10 * tens)
+    _WORDS.update({f'{name} {unit}': str(10 * tens + n) for n, unit in enumerate(_UNITS, 1)})
+_HOUSE_NUMBER = r'(?:[0-9]{1,4}|' + '|'.join(sorted(_WORDS, key=len, reverse=True)) + r')'
 _ADDRESS = re.compile(r'(?:дом\s+|д\.\s*)?(?P<house>[0-9]{1,4}|'
                       + '|'.join(sorted(_WORDS, key=len, reverse=True)) + r')(?P<suffix>.*)')
 _MARKERS = {"корпус": "corpus", "к": "corpus", "корп": "corpus",
@@ -108,11 +112,33 @@ _TYPE = '(?:' + '|'.join(_TYPES) + r')\.?'
 _WORD = r'[а-яё]+(?:-[а-яё]+)*'
 _NAME = rf'{_WORD}(?:\s+{_WORD}){{0,3}}'
 _EXPLICIT = re.compile(rf'(?:(?P<prefix>{_TYPE})(?:\s+|(?<=\.))(?P<name>{_NAME})|(?P<name2>{_NAME})\s+(?P<suffix>{_TYPE}))')
-_HOUSE_START = re.compile(r'(?:\s*,\s*|\s+)(?=(?:дом\b|д\.|[0-9]|' + '|'.join(_WORDS) + r'\b))')
+_HOUSE_START = re.compile(r'(?:\s*,\s*|\s+)(?=дом\b|д\.|[0-9]|' + _HOUSE_NUMBER + r'\b)')
 _NUM = r'(?:[0-9]{1,3}|' + '|'.join(_NUMBERS) + ')'
 _COMPONENT = re.compile(r'\s*(?:(корпус|корп|к|строение|стр|дробь|/)\.?\s*(' + _NUM +
                         r')|(?:литера|литер|лит)\.?\s*([а-яё])|([а-яё])(?=\s|$))')
-_RESERVED = set(_TYPES) | set(_MARKERS) | {'и', 'или', 'не', 'дом', 'город', 'г', 'москва', 'бюджет'}
+_RESERVED = set(_TYPES) | set(_MARKERS) | {
+    'и', 'или', 'не', 'дом', 'город', 'г', 'москва', 'бюджет', 'я', 'мы', 'у', 'вот', 'ой', 'нет',
+    'ну', 'да', 'смотрите', 'пожалуйста', 'кажется', 'живу', 'сейчас', 'адрес', 'подключите',
+    'в', 'квартиру', 'квартира', 'домой', 'себе',
+}
+_APARTMENT = re.compile(r'\b(?:квартир[ауы]|кв\.)\s*' + _HOUSE_NUMBER + r'(?:[а-я])?\b', re.I)
+_HOUSE_REVISION = re.compile(
+    r'\b(?:не\s+)?дом\s+' + _HOUSE_NUMBER + r'\b'
+    r'(?:[\s,.]+(?:корпус|строение|дробь|литера)\s+(?:\d+|[а-яё]+))*'
+    r'[\s,.!…]+(?:(?:а|ой|нет|точнее|вернее|поправка)[\s,.!…]+)+'
+    r'(?:дом\s+)?(?P<house>' + _HOUSE_NUMBER + r')\b'
+)
+
+
+def normalize_spoken_house(text: str) -> str:
+    """Keep the final explicit house correction and omit apartment numbers from coverage lookups."""
+    if not re.search(r'\b(?:дом|корпус|квартир[ауы]|кв\.)', text):
+        return text
+    text = _APARTMENT.sub('', text).rstrip(' ,.')
+    while True:
+        text, changes = _HOUSE_REVISION.subn(r'дом \g<house>', text, count=1)
+        if not changes:
+            return text
 
 
 class DemoAddressAdapter(FixtureAddressAdapter):
@@ -155,6 +181,32 @@ class DemoAddressAdapter(FixtureAddressAdapter):
         detail = normalized[boundary.end():] if boundary else ''
         return street, ' '.join(detail.replace(',', ' ').split())
 
+    @classmethod
+    def building_parts(cls, detail: str) -> dict[str, str] | None:
+        house, tail = cls.split_house(detail)
+        if not house or not int(house) or tail[:1].isdigit():
+            return None
+        parts = {'house': str(int(house))}
+        while tail:
+            component = _COMPONENT.match(tail)
+            if not component:
+                return None
+            marker, number, letter, bare_letter = component.groups()
+            if bare_letter and (tail.startswith(' ') or bare_letter in {'к', 'с'}):
+                return None
+            key = _MARKERS[marker] if marker else 'letter'
+            if key in parts:
+                return None
+            if number:
+                value = str(int(_NUMBERS.get(number, number)))
+                if value == '0':
+                    return None
+            else:
+                value = (letter or bare_letter).upper()
+            parts[key] = value
+            tail = tail[component.end():]
+        return parts
+
     async def resolve_address(self, text: str) -> AddressResult:
         street, detail = self.split_street(text)
         if not street:
@@ -162,28 +214,10 @@ class DemoAddressAdapter(FixtureAddressAdapter):
         fixture = await super().resolve_address(text)
         if fixture.status != 'not_found':
             return fixture
-        house, tail = self.split_house(detail)
-        if not house or not int(house) or tail[:1].isdigit():
+        building = self.building_parts(detail)
+        if not building:
             return fixture
-        parts = dict(city='Санкт-Петербург', street=street, house=str(int(house)))
-        while tail:
-            component = _COMPONENT.match(tail)
-            if not component:
-                return fixture
-            marker, number, letter, bare_letter = component.groups()
-            if bare_letter and (tail.startswith(' ') or bare_letter in {'к', 'с'}):
-                return fixture
-            key = _MARKERS[marker] if marker else 'letter'
-            if key in parts:
-                return fixture
-            if number:
-                value = str(int(_NUMBERS.get(number, number)))
-                if value == '0':
-                    return fixture
-            else:
-                value = (letter or bare_letter).upper()
-            parts[key] = value
-            tail = tail[component.end():]
+        parts = dict(city='Санкт-Петербург', street=street, **building)
         matches = _HOUSES.get((street, parts['house']), ())
         if matches and len(parts) == 3:
             return await super().resolve_address(f"{street} {parts['house']}")
@@ -191,7 +225,7 @@ class DemoAddressAdapter(FixtureAddressAdapter):
             if known.model_dump(exclude={'house_id'}, exclude_none=True) == parts:
                 return ResolvedAddress(status='resolved', address=known.model_copy())
         try:
-            address = self.store.resolve(parts)
+            address = self.store.resolve(parts, simulate_coverage=not matches)
         except (sqlite3.Error, OSError):
             return UnresolvedAddress(status='error')
         return ResolvedAddress(status='resolved', address=address)

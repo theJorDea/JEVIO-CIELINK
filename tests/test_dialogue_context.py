@@ -74,7 +74,7 @@ def test_equipment_and_unrecognized_followups_preserve_facts_not_consent(call):
     assert state.monthly_budget == 2200 and state.address.structure == '1'
 
 
-def test_price_question_then_order_intent_requires_fresh_delivered_confirmation(tmp_path):
+def test_factual_question_then_explicit_order_reuses_unchanged_heard_terms(tmp_path):
     store = OperationStore(f'sqlite:///{tmp_path / "orders.db"}')
     state = SessionState(context=SessionContext(session_id='price', channel='web'))
     dialogue = ConfirmedDialogue(Consultation(FixtureQuoteAdapter()), store)
@@ -87,12 +87,13 @@ def test_price_question_then_order_intent_requires_fresh_delivered_confirmation(
     dialogue.delivered()
     say('А сколько будет стоить после акции?')
     assert dialogue.proposal is None
-    assert say('да оформляйте') == terms
+    assert 'хотите оформить' in say('да') and dialogue.proposal is None
+    assert 'На какой номер' in say('да оформляйте')
     new_key = dialogue.proposal.key
-    assert old_key != new_key and not dialogue.proposal.delivered
-    assert say('да оформляйте') == terms
+    assert old_key != new_key and dialogue.proposal.collecting_phone
     assert store.lookup_operation(old_key) is None and store.lookup_operation(new_key) is None
+    say('8 900 000 12 34')
     dialogue.delivered()
-    say('да оформляйте')
+    say('да')
     receipt = store.lookup_operation(new_key)
     assert receipt.operation_type == 'order' and receipt.confirmed_terms['monthly_budget'] == '2000'

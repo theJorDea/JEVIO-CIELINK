@@ -11,13 +11,21 @@ export type Summary = {
   status?: string | null;
   outcome?: string | null;
   analysis_status?: string | null;
+  ai_status?: string | null;
+  quality_counts?: { positive: number; warning: number; critical: number } | null;
   recording_status?: 'complete' | 'partial' | null;
   tts_engine?: string | null;
 };
 export type Analysis = {
   status: string;
   summary?: string;
-  findings?: { offset_ms: number; label: string; detail: string }[];
+  findings?: AnalysisFinding[];
+};
+export type AnalysisFinding = {
+  offset_ms: number;
+  label: string;
+  detail: string;
+  severity?: 'critical' | 'warning' | 'neutral';
 };
 export type WorkflowTask = {
   id: string;
@@ -35,6 +43,19 @@ export type Workflow = {
   priority?: string | null;
   tasks: WorkflowTask[];
 };
+export type ApplicationReview = {
+  status: 'checked' | 'review';
+  phone_scope?: 'full' | 'last_four' | null;
+  equipment?: {name?: string | null; price_rub?: number | null} | null;
+  connection_type?: string | null;
+  fields: {
+    field: string;
+    label: string;
+    status: 'match' | 'mismatch' | 'unverified';
+    offset_ms: number | null;
+    heard?: string | null;
+  }[];
+};
 export type SessionDetail = Summary & {
   events?: EvidenceEvent[] | null;
   tracks?: Track[] | null;
@@ -43,12 +64,15 @@ export type SessionDetail = Summary & {
   offer?: unknown;
   address?: string | null;
   phone?: string | null;
+  display_phone?: string | null;
+  can_analyze?: boolean;
   connection_type?: string | null;
   coverage_status?: string | null;
   error?: unknown;
   analysis_error?: unknown;
   analysis?: Analysis | null;
   workflow?: Workflow | null;
+  application_review?: ApplicationReview | null;
 };
 const record = (x: unknown): x is Record<string, unknown> =>
   x !== null && typeof x === 'object' && !Array.isArray(x);
@@ -57,45 +81,45 @@ const summary = (x: unknown): x is Summary =>
   record(x) &&
   typeof x.id === 'string' &&
   x.id.length > 0 &&
-  ['status', 'outcome', 'analysis_status', 'started_at', 'tts_engine'].every(
+  ['status', 'outcome', 'analysis_status', 'ai_status', 'started_at', 'tts_engine'].every(
     (k) => x[k] == null || typeof x[k] === 'string',
   ) &&
+  (x.quality_counts == null || validQualityCounts(x.quality_counts)) &&
   (x.recording_status == null || x.recording_status === 'complete' || x.recording_status === 'partial') &&
   (x.number == null || (nonnegative(x.number) && Number.isSafeInteger(x.number))) &&
   (x.duration_ms == null || nonnegative(x.duration_ms)) &&
   (x.has_audio == null || typeof x.has_audio === 'boolean') &&
   (x.peaks == null || (Array.isArray(x.peaks) && x.peaks.every(nonnegative)));
+function validQualityCounts(value: unknown): boolean {
+  return record(value) && ['positive', 'warning', 'critical'].every(key =>
+    nonnegative(value[key]) && Number.isSafeInteger(value[key]));
+}
 const invalid = () => new Error('Формат ответа не соответствует API.');
 export function sessionList(x: unknown): Summary[] {
   if (!Array.isArray(x) || !x.every(summary)) throw invalid();
   return x;
 }
+export function parseAnalysis(a: unknown): Analysis {
+  if (!record(a) || typeof a.status !== 'string'
+    || (a.summary != null && typeof a.summary !== 'string')
+    || (a.findings != null && (!Array.isArray(a.findings) || !a.findings.every(f =>
+      record(f) && nonnegative(f.offset_ms) && typeof f.label === 'string' && typeof f.detail === 'string'
+      && (f.severity === undefined || (typeof f.severity === 'string' && ['critical', 'warning', 'neutral'].includes(f.severity)))
+    )))) throw invalid();
+  return a as Analysis;
+}
+
 export function sessionDetail(x: unknown): SessionDetail {
   if (!summary(x) || !record(x)) throw invalid();
   const fields: Record<string, unknown> = x;
+  if (fields.can_analyze != null && typeof fields.can_analyze !== 'boolean') throw invalid();
   if (
-    !['address', 'phone', 'connection_type', 'coverage_status'].every(
+    !['address', 'phone', 'display_phone', 'connection_type', 'coverage_status'].every(
       (k) => fields[k] == null || typeof fields[k] === 'string',
     )
   )
     throw invalid();
-  const a = fields.analysis;
-  if (
-    a != null &&
-    (!record(a) ||
-      typeof a.status !== 'string' ||
-      (a.summary != null && typeof a.summary !== 'string') ||
-      (a.findings != null &&
-        (!Array.isArray(a.findings) ||
-          !a.findings.every(
-            (f) =>
-              record(f) &&
-              nonnegative(f.offset_ms) &&
-              typeof f.label === 'string' &&
-              typeof f.detail === 'string',
-          ))))
-  )
-    throw invalid();
+  if (fields.analysis != null) parseAnalysis(fields.analysis);
   const w = fields.workflow;
   if (
     w != null &&
@@ -137,7 +161,6 @@ export function sessionDetail(x: unknown): SessionDetail {
 export function useResource<T>(url: string, parse: (x: unknown) => T, refresh: number) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState('');
-  const [updated, setUpdated] = useState<Date>();
   useEffect(() => {
     let stopped = false,
       busy = false,
@@ -161,7 +184,6 @@ export function useResource<T>(url: string, parse: (x: unknown) => T, refresh: n
         const value = parse(await res.json());
         if (!stopped) {
           setData(value);
-          setUpdated(new Date());
           setError('');
         }
         delay = 5000;
@@ -182,5 +204,5 @@ export function useResource<T>(url: string, parse: (x: unknown) => T, refresh: n
       document.removeEventListener('visibilitychange', load);
     };
   }, [url, parse, refresh]);
-  return { data, error, updated };
+  return { data, error };
 }

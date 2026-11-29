@@ -16,10 +16,47 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _post(key: str, data: dict) -> dict:
+def _streamed_completion(response, on_content):
+    """Read OpenAI-compatible SSE. Ignore provider reasoning and usage-only chunks."""
+    parts = []
+    size = 0
+    finish = None
+    while True:
+        line = response.readline(65_537)
+        if not line:
+            break
+        size += len(line)
+        if len(line) > 65_536 or size > 2_000_000:
+            raise ValueError('oversized stream')
+        if not line.startswith(b'data:'):
+            continue
+        payload = line[5:].strip()
+        if payload == b'[DONE]':
+            break
+        chunk = json.loads(payload)
+        if 'error' in chunk:
+            raise ValueError('provider stream failed')
+        for choice in chunk.get('choices', []):
+            if choice.get('index', 0) != 0:
+                continue
+            token = (choice.get('delta') or {}).get('content')
+            if token:
+                if not isinstance(token, str):
+                    raise ValueError('invalid streamed content')
+                parts.append(token)
+                if on_content:
+                    on_content(token)
+            if choice.get('finish_reason'):
+                finish = choice['finish_reason']
+    return {'choices': [{'finish_reason': finish, 'message': {'content': ''.join(parts)}}]}
+
+
+def _post(key: str, data: dict, *, timeout: float = 2.5, on_content=None) -> dict:
     req = urllib.request.Request(URL, data=json.dumps(data).encode(), headers={
         'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
-    with urllib.request.build_opener(_NoRedirect()).open(req, timeout=2.5) as response:
+    with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout) as response:
+        if data.get('stream') and response.headers.get_content_type() == 'text/event-stream':
+            return _streamed_completion(response, on_content)
         body = response.read(65537)
         if len(body) > 65536:
             raise ValueError('oversized response')
@@ -30,6 +67,10 @@ def _request(key: str, question: str) -> str | None:
     data = {'model': MODEL, 'temperature': 0.2, 'max_tokens': 90, 'stream': False,
             'messages': [{'role': 'system', 'content': 'Кратко и простыми словами по-русски объясни технический вопрос о домашнем интернете. Одно короткое предложение, без примеров и метафор. Примеры стиля: «Пинг показывает задержку сигнала в сети.» «Роутер соединяет домашние устройства с интернетом.» «Wi-Fi связывает устройства без проводов.» Не называй цены, адреса, условия оператора и не обещай никаких действий.'},
                          {'role': 'user', 'content': question}]}
+    if re.search(r'\b(?:отличается|разница)\b', question):
+        data['model'] = 'google/gemini-2.5-flash'
+        data['messages'][0]['content'] = ('Кратко сравни оба понятия домашней сети на русском языке. '
+                                          'Два коротких предложения. Никаких данных о тарифах или действиях оператора.')
     text = _post(key, data)['choices'][0]['message']['content']
     return text.strip() if isinstance(text, str) and 0 < len(text.strip()) <= 450 else None
 
@@ -90,8 +131,12 @@ async def classify_equipment_intent(text: str) -> str:
         return 'unknown'
 
 
+def explanation_key():
+    return os.environ.get('POLZA_API_KEY') or os.environ.get('CIELINK_ADVISOR_POLZA_API_KEY')
+
+
 async def explain(text: str) -> str | None:
-    key = os.environ.get('POLZA_API_KEY')
+    key = explanation_key()
     if not key:
         return None
     try:

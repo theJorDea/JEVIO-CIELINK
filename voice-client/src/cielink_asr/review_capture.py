@@ -56,14 +56,23 @@ class ReviewCapture:
                 tracks = [stack.enter_context(wave.open(str(path), 'wb')) for path in self.paths]
                 for wav in tracks:
                     wav.setparams((1, 2, self.rate, 0, 'NONE', 'not compressed'))
+                written = 0
+                next_checkpoint = self.rate
                 while not self._done.is_set() or not self._queue.empty():
                     try:
                         frames = self._queue.get(timeout=.05)
                     except Empty:
                         continue
+                    written += len(frames[0])
+                    checkpoint = written >= next_checkpoint
                     for wav, frame in zip(tracks, frames, strict=True):
-                        samples = np.rint(np.clip(frame, -1, 1) * 32767).astype('<i2')
-                        wav.writeframesraw(samples.tobytes())
+                        samples = np.rint(np.clip(frame, -1, 1) * 32767).astype('<i2').tobytes()
+                        if checkpoint:
+                            wav.writeframes(samples)  # Leave a readable WAV if the console closes abruptly.
+                        else:
+                            wav.writeframesraw(samples)
+                    if checkpoint:
+                        next_checkpoint = written + self.rate
         except Exception as error:
             self._error = error
             self.stopped = 'recording disk error'

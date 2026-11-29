@@ -18,7 +18,7 @@ router = APIRouter()
 MAX_BYTES = 16 * 1024 * 1024
 MAX_SECONDS = 120
 MAX_PAIR_SECONDS = 30 * 60
-VOICE_ENGINES = frozenset(('silero', 'eleven-v4-turbo', 'omnivoice', 'kokoro', 'qwen'))
+VOICE_ENGINES = frozenset(('silero', 'eleven-v4-turbo', 'eleven-flash-v2.5', 'omnivoice', 'kokoro', 'qwen'))
 
 
 @dataclass

@@ -29,6 +29,11 @@ def test_socket_to_live_card_and_receipt(monkeypatch):
                 result = client.get(path).json()
                 if result['status'] == 'finished': break
                 time.sleep(.01)
-            assert result['outcome'] == 'coverage_request' and receipt_text.endswith(f"Номер {result['receipt']['spoken_reference']}.")
+            assert result['outcome'] == 'coverage_request'
+            assert f"Номер обращения {result['receipt']['spoken_reference']}." in receipt_text
             assert result['coverage_status'] == 'unknown' and not result['tracks']
+            decisions = [event for event in result['events'] if event['type'] == 'reply_generated']
+            assert [event['route'] for event in decisions] == ['local:consultation', 'local:crm']
+            assert all(isinstance(event['decision_ms'], int) and event['decision_ms'] >= 0 for event in decisions)
+            assert all('decision_ms' not in event for event in result['events'] if event['type'] != 'reply_generated')
             assert ReviewStore(review_db).analyze_next() == 'complete'

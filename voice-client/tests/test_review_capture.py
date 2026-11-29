@@ -1,3 +1,4 @@
+import time
 import wave
 from types import SimpleNamespace
 
@@ -90,5 +91,29 @@ def test_truncates_at_bound_and_stops_on_overrun(monkeypatch):
         cap.append(block, block, CLOCK, 0, None)
         cap.append(block, block, CLOCK, 20, status)
         assert cap.stopped and cap.count == expected
+        cap.finish()
+        cap.discard()
+
+
+def test_both_wav_headers_can_be_read_before_disconnect():
+    cap = rc.ReviewCapture(URL, READY, 8000)
+    frame = np.full(160, .2, dtype=np.float32)
+    try:
+        for i in range(105):
+            cap.append(frame, -frame, CLOCK, i * 20, None)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                for path in cap.paths:
+                    with wave.open(str(path)) as wav:
+                        if wav.getnframes() < 16000 or len(wav.readframes(16000)) < 32000:
+                            break
+                else:
+                    return
+            except (FileNotFoundError, EOFError, wave.Error):
+                pass
+            time.sleep(.01)
+        pytest.fail('both WAV headers should expose two seconds while the session is still open')
+    finally:
         cap.finish()
         cap.discard()

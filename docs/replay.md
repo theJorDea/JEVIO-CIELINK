@@ -32,6 +32,16 @@ Alternatively use the existing virtual environment's Python. Omit `--output` for
 
 For a turn with `context`, replay compares the actual server snapshot field-by-field before the simulated display acknowledgement. CRM rows are still checked after every turn, including questions and clarification. The final card is compared to the durable operation, not just the last generated text.
 
+## Регрессии из звонков Silero
+
+| Звонки в локальном журнале | Что сломалось | Что проверяем после исправления |
+|---|---|---|
+| №34, 35, 37 | Распознавание вернуло 7–8 цифр, и агент повторял общий вопрос о телефоне. | Агент объясняет, что услышал неполный номер, принимает начало и последние четыре цифры отдельно. После поправки хвоста ждёт, пока клиент услышит новую сверку и подтвердит её. До этого в CRM пусто. |
+| №38 | На «номер дома не знаю» агент забывал уже названную улицу и пытался искать адрес заново. | Улица остаётся в черновике. Поиск начинается после того, как клиент назовёт номер дома. |
+| №5 | После передачи вопроса специалисту агент отвечал номером квитанции на каждое «Что дальше?». | Ответ зависит от сохранённого действия. Агент объясняет дальнейший шаг и смысл номера, а повторное согласие возвращает ту же квитанцию. |
+
+`python -m pytest -q tests/test_consent.py tests/test_voice.py` проверяет эти реакции на текст, который получает бэкенд. Для проверки распознавания повторите голосовые сценарии с тем же GigaAM и голосами. Сверьте длину распознанного номера, финальную карточку и число записей в CRM.
+
 ## Reading the benchmark
 
 `local_final_to_reply_ms` is measured by the client from sending a final to receiving the complete reply frame, including loopback transport and server work. `local_server_read_ms` pairs server trace `start` and `ready` offsets by revision and operation (integer ms; a real read can round to zero). Neither measure uses the synthetic transcript offsets. `unused_reads` counts started tool reads not consumed by any final in the recorded trace; cancellation is not required for a read to be unused. The trace is bounded in the application; these short scenarios fit. Summaries use the median and nearest-rank p95 over measured final turns; failed cases remain in the call denominator. A transport exception before case completion contributes no timings.

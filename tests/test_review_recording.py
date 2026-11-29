@@ -51,9 +51,10 @@ def test_capture_active_only(app):
 
 
 @pytest.mark.parametrize('app', [api.app, gemini_trial.app])
-def test_long_recording_pair_is_registered_atomically(app, tmp_path):
+@pytest.mark.parametrize('engine', ['silero', 'eleven-flash-v2.5'])
+def test_long_recording_pair_is_registered_atomically(app, tmp_path, engine):
     with local(app) as client, client.websocket_connect(
-        WS, headers={**OPT_IN, 'X-Cielink-TTS': 'silero'}
+        WS, headers={**OPT_IN, 'X-Cielink-TTS': engine}
     ) as ws:
         ready = ws.receive_json()
         sid = ready['session_id']
@@ -74,7 +75,7 @@ def test_long_recording_pair_is_registered_atomically(app, tmp_path):
         assert client.post(url, headers=headers, content=caller + agent).status_code == 409
         detail = client.get('/api/sessions/' + sid).json()
         assert detail['recording_status'] == 'complete'
-        assert detail['tts_engine'] == 'silero'
+        assert detail['tts_engine'] == engine
         assert detail['duration_ms'] == 121025
         assert [t['start_ms'] for t in detail['tracks']] == [7, 25]
         for track, expected in zip(detail['tracks'], (caller, agent), strict=True):

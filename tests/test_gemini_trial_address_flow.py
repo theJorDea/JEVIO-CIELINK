@@ -73,11 +73,19 @@ def test_replay_uses_verified_catalog_and_needs_delivered_application_prompt(tmp
         assert say('Да, верно.')['route'] == 'funnel:application'
         ws.send_json({'type': 'playback_interrupted', 'reply_id': last['reply_id'], 'offset_ms': 2})
         assert say('Да, готов.', heard=False)['route'] == 'funnel:application'
-        assert say('Да, оформляйте.')['route'] == 'funnel:completed'
-        assert say('Да, оформляйте.')['route'] == 'funnel:completed'
+        saved = say('Да, оформляйте.')
+        again = say('Да, оформляйте.')
+        assert saved['route'] == again['route'] == 'funnel:completed'
+        assert 'Номер заявки' in saved['text'] and saved['text'].split()[-1] == again['text'].split()[-1]
     detail = client.get(f'/api/sessions/{sid}').json()
     assert detail['outcome'] == 'demo_application'
     assert detail['phone'] == '+7 ••• ••• 72 15'
+    receipt = detail['receipt']
+    assert receipt['spoken_reference'] > 0
+    assert receipt['confirmed_terms']['phone'] == detail['phone']
+    crm = trial.OperationStore('sqlite:///local-data/crm.sqlite3')
+    assert crm.lookup_reference(receipt['spoken_reference']).session_id == sid
+    assert '79000007215' not in str(detail)
     assert sum(event['type'] == 'demo_application_confirmed' for event in detail['events']) == 1
     assert '900 000' not in str(detail)
     assert all(event.get('text') not in {'Ой, точнее, 12 34.', 'Ой, точнее, 72 15.'} for event in detail['events'])

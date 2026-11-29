@@ -46,8 +46,48 @@ export function transcript(events: readonly TimelineEvent[]): Turn[] {
 }
 
 // Web Audio uses one clock for both roles, including overlapping segments and silent gaps.
-export function segmentAt(startMs: number, durationSec: number, positionMs: number) {
+export function segmentAt(startMs: number, durationSec: number, positionMs: number, rate = 1) {
   const delta = (positionMs - startMs) / 1000;
   if (delta >= durationSec) return null;
-  return { delay: Math.max(0, -delta), offset: Math.max(0, delta) };
+  return { delay: Math.max(0, -delta) / rate, offset: Math.max(0, delta) };
+}
+
+export function playbackPosition(startMs: number, elapsedSeconds: number, rate: number, endMs: number) {
+  return Math.min(endMs, startMs + Math.max(0, elapsedSeconds) * 1000 * rate);
+}
+
+export function trackPeaks(clips: readonly {role: string; start: number; buffer: AudioBuffer}[], duration: number, count: number) {
+  const mix = Array<number>(count).fill(0);
+  const channels = new Map<string, number[]>();
+  if (duration <= 0) return { mix, channels };
+  for (const { role, start, buffer } of clips) {
+    const peaks = channels.get(role) ?? Array<number>(count).fill(0);
+    channels.set(role, peaks);
+    const samplesPerBin = duration * buffer.sampleRate / (1000 * count);
+    const firstSample = start * buffer.sampleRate / 1000;
+    const stride = Math.max(1, Math.floor(samplesPerBin / 192));
+    for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+      const samples = buffer.getChannelData(channel);
+      for (let i = 0; i < samples.length; i += stride) {
+        const bin = Math.floor((firstSample + i) / samplesPerBin);
+        if (bin >= count) break;
+        const value = Math.abs(samples[i]);
+        peaks[bin] = Math.max(peaks[bin], value);
+        mix[bin] = Math.max(mix[bin], value);
+      }
+    }
+  }
+  return { mix, channels };
+}
+
+export function markerLanes<T extends { offset_ms: number }>(findings: readonly T[], duration: number, width: number) {
+  const lastByLane: number[] = [];
+  return [...findings].filter(f => validTime(f.offset_ms) && f.offset_ms <= duration)
+    .sort((a, b) => a.offset_ms - b.offset_ms).slice(0, 5).map(finding => {
+      const x = (finding.offset_ms / Math.max(1, duration)) * width;
+      const free = lastByLane.findIndex(last => x - last >= 36);
+      const lane = free < 0 ? lastByLane.length : free;
+      lastByLane[lane] = x;
+      return { finding, lane };
+    });
 }

@@ -55,6 +55,8 @@ class CielinkAgent(Agent):
         reply = await asyncio.shield(self.pending_reply)
         self.pending_reply = None
         await self.record('reply_generated', self.offset_ms(), reply)
+        offer = self.state.active_offer
+        kind, snapshot = self.rules.price_evidence(reply, offer.model_dump(mode='json') if offer else None)
         speech = self.session.say(reply)
         await speech.wait_for_playout()
         end = self.offset_ms()
@@ -66,10 +68,8 @@ class CielinkAgent(Agent):
             await self.record('playback_interrupted', end)
             return
         self.delivered_at = delivered_at
-        self.dialogue.delivered()
-        offer = self.state.active_offer
-        verified = offer.model_dump(mode='json') if offer else None
-        await self.record('offer_verified', end, json.dumps(verified, ensure_ascii=False))
+        self.dialogue.delivered(reply)
+        await self.record(kind, end, json.dumps(snapshot, ensure_ascii=False))
         await self.record('playback_ended', end, reply)
 
     async def finish(self):
@@ -78,10 +78,11 @@ class CielinkAgent(Agent):
         await self.rules.reads.close()
         receipt = self.dialogue.receipt
         offer = self.state.active_offer
-        outcome = receipt.operation_type if receipt else ('no_action' if self.dialogue.finished else 'disconnected')
+        outcome = receipt.operation_type if receipt else ('no_action' if self.dialogue.no_action else 'disconnected')
         await asyncio.to_thread(
             self.review.finish_session, self.state.context.session_id, outcome,
             receipt=asdict(receipt) if receipt else None,
+            phone=self.dialogue.masked_phone,
             offer=offer.model_dump(mode='json') if offer else None,
             coverage_status=self.rules.coverage_status,
             address=self.rules.describe(self.state.address) if self.state.address else None,

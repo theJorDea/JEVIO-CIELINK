@@ -112,20 +112,28 @@ def test_model_suggestion_does_not_create_a_confirmable_proposal(session, monkey
 def test_unstructured_voice_turn_uses_conversation_llm(monkeypatch, tmp_path):
     class ConversationModel:
         def respond(self, text, *, context, history):
-            assert text == 'Кто такие, блять?'
-            return 'Я голосовой помощник SkyNet. Чем могу помочь?'
+            if text == 'Кто такие, блять?':
+                assert history == []
+                return 'Я голосовой помощник SkyNet. Чем могу помочь?'
+            assert text == 'А чем именно?'
+            assert history[-1] == {'role': 'assistant', 'content': 'Я голосовой помощник SkyNet. Чем могу помочь?'}
+            return 'Могу рассказать, как подключить домашний интернет.'
 
     from cielink import voice
     monkeypatch.setattr(voice.VoiceLLM, 'from_env', classmethod(lambda cls: ConversationModel()))
     monkeypatch.chdir(tmp_path)
     with TestClient(create_app()).websocket_connect('/ws/voice') as ws:
         assert ws.receive_json()['type'] == 'ready'
-        ws.send_json({'type': 'final', 'text': 'Кто такие, блять?', 'offset_ms': 1})
-        assert ws.receive_json()['event']['type'] == 'final'
-        event = ws.receive_json()['event']
-        reply = ws.receive_json()
-        assert event['route'] == 'llm:conversation'
-        assert reply['text'] == 'Я голосовой помощник SkyNet. Чем могу помочь?'
+        for offset, (text, expected) in enumerate([
+            ('Кто такие, блять?', 'Я голосовой помощник SkyNet. Чем могу помочь?'),
+            ('А чем именно?', 'Могу рассказать, как подключить домашний интернет.'),
+        ], 1):
+            ws.send_json({'type': 'final', 'text': text, 'offset_ms': offset})
+            assert ws.receive_json()['event']['type'] == 'final'
+            event = ws.receive_json()['event']
+            reply = ws.receive_json()
+            assert event['route'] == 'llm:conversation'
+            assert reply['text'] == expected
 
 
 def test_out_of_scope_region_is_answered_by_local_rules(session):
@@ -135,3 +143,116 @@ def test_out_of_scope_region_is_answered_by_local_rules(session):
 
     assert 'Санкт-Петербурге' in answer and 'Ленинградской области' in answer
     model.assert_not_awaited()
+
+
+@pytest.mark.parametrize('text', [
+    'Я вас перебил, можете повторить, пожалуйста?',
+    'Ой, не расслышала. Можно ещё раз?',
+    'Извините, что вы только что сказали?',
+])
+def test_natural_repeat_returns_last_reply_and_keeps_consent_pending(session, text):
+    say, _ = session
+    offer = say('Учебная улица, дом 18 корпус 1', 'local:consultation')
+    assert say(text, 'local:repeat') == offer
+    assert say('Да', 'local:crm') == offer
+
+
+def test_move_and_unknown_building_after_interruption(session):
+    say, _ = session
+    assert 'Оформить заявку?' in say('Учебная улица, дом 18 корпус 1', 'local:consultation')
+    updated = say('Секунду, это я сейчас тут живу. Переезжаю во второй!', 'local:consultation')
+    assert 'корпус 2' in updated and 'проверку' in updated and 'рублей' not in updated
+    other = say('Нет, всё-таки корпус 99.', 'local:consultation')
+    assert 'корпус 99' in other and 'проверку' in other and 'рублей' not in other
+    assert 'Оформить заявку?' not in say('Да, подключайте', 'local:crm')
+
+
+def test_fast_barge_in_before_client_interrupt_callback(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    with TestClient(create_app()).websocket_connect('/ws/voice') as ws:
+        ws.receive_json()
+        ws.send_json({'type': 'final', 'offset_ms': 1, 'text': 'Нужен специалист'})
+        ws.receive_json()
+        ws.receive_json()
+        first = ws.receive_json()
+        ws.send_json({'type': 'playback_started', 'reply_id': first['reply_id'], 'offset_ms': 2})
+        assert ws.receive_json()['event']['type'] == 'playback_started'
+        ws.send_json({'type': 'final', 'offset_ms': 3, 'text': 'Что?'})
+        ws.receive_json()
+        ws.receive_json()
+        second = ws.receive_json()
+        assert second['text'] == first['text'] and second['route'] == 'local:repeat'
+
+
+def test_unconfigured_polza_advertises_local_rules(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('CIELINK_LLM_PROVIDER', 'polza')
+    monkeypatch.delenv('POLZA_API_KEY', raising=False)
+    monkeypatch.delenv('CIELINK_ADVISOR_POLZA_API_KEY', raising=False)
+    with TestClient(create_app()).websocket_connect('/ws/voice') as ws:
+        assert ws.receive_json()['config']['llm'] == 'rules'
+
+
+@pytest.mark.parametrize('provider', ['openai-compatible', 'ollama', 'polza'])
+def test_conversation_cannot_announce_a_saved_order(tmp_path, monkeypatch, provider):
+    from cielink.voice_llm import VoiceLLM
+
+    monkeypatch.chdir(tmp_path)
+
+    def invent_order(self, text, **kwargs):
+        return 'Ваша заявка принята.'
+
+    monkeypatch.setattr(VoiceLLM, 'respond', invent_order)
+    monkeypatch.setattr(VoiceLLM, 'from_env', classmethod(lambda cls: VoiceLLM(
+        provider=provider, model='test', base_url='http://unused.invalid', api_key=None, timeout=1)))
+    # A new socket constructs the voice model from the patched provider.
+    with TestClient(create_app()).websocket_connect('/ws/voice') as ws:
+        ws.receive_json()
+        ws.send_json({'type': 'final', 'text': 'Кто вы такие?', 'offset_ms': 1})
+        assert ws.receive_json()['event']['type'] == 'final'
+        generated = ws.receive_json()['event']
+        assert generated['operation'] is None and generated['route'] != 'llm:conversation'
+        assert 'заявка принята' not in ws.receive_json()['text'].lower()
+
+
+@pytest.mark.parametrize('label,used', [('speed', True), ('order', False), ('Попросите имя', False), ('timeout', False)])
+def test_unfamiliar_offer_question_can_only_select_a_verified_fact(tmp_path, monkeypatch, label, used):
+    from cielink import voice
+    from unittest.mock import Mock
+
+    model = Mock(timeout=.10)
+    model.offer_topic.side_effect = TimeoutError if label == 'timeout' else None
+    model.offer_topic.return_value = label
+    monkeypatch.setattr(voice.VoiceLLM, 'from_env', classmethod(lambda cls: model))
+    monkeypatch.chdir(tmp_path)
+    with TestClient(create_app()).websocket_connect('/ws/voice') as ws:
+        ws.receive_json()
+        def turn(text, offset):
+            ws.send_json({'type': 'final', 'text': text, 'offset_ms': offset})
+            ws.receive_json()
+            event = ws.receive_json()['event']
+            return event, ws.receive_json()
+        turn('Учебная улица, дом 18 корпус 1', 1)
+        event, reply = turn('Подскажите, насколько шустро всё полетит?', 2)
+        model.offer_topic.assert_called_once()
+        model.respond.assert_not_called()
+        assert event['operation'] is None
+        assert (reply['route'] == 'llm:offer_topic') == used
+        assert 'имя' not in reply['text'].lower()
+        if used:
+            assert 'мегабит' in reply['text']
+
+
+def test_pending_hint_only_for_opted_in_technical_comparison(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('CIELINK_ADVISOR_POLZA_API_KEY', 'test')
+    monkeypatch.setattr(gemini, 'explain', AsyncMock(return_value=None))
+    with TestClient(create_app()).websocket_connect('/ws/voice', headers={'X-Cielink-Wait-Cue': '1'}) as ws:
+        ws.receive_json()
+        for i, question in enumerate(['Что такое пинг?', 'Чем отличается пинг от скорости интернета?'], 1):
+            ws.send_json({'type': 'final', 'text': question, 'offset_ms': i})
+            assert ws.receive_json()['event']['type'] == 'final'
+            if i == 2:
+                assert ws.receive_json() == {'type': 'lookup_pending', 'input_offset_ms': i}
+            assert ws.receive_json()['event']['type'] == 'reply_generated'
+            assert 'Пинг' in ws.receive_json()['text']

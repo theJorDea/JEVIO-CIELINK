@@ -12,64 +12,106 @@ import warnings
 from pathlib import Path
 from threading import Event
 from urllib.parse import quote
-from urllib.request import Request, urlopen
 from typing import Any, Callable
+
+
+ELEVEN_MODELS = {
+    'eleven-v4-turbo': 'eleven_v4_turbo',
+    'eleven-flash-v2.5': 'eleven_flash_v2_5',
+}
+DEMO_VOICE = 'EXAVITQu4vr4xnSDxMaL'  # Sarah
+
+
+class _ElevenBusy(RuntimeError):
+    pass
 
 
 class ElevenTurboTTS:
     sample_rate = 24_000
 
-    def __init__(self, *, speaker: str | None = None) -> None:
-        self._key = os.environ.get("ELEVENLABS_API_KEY", "").strip()
-        if not self._key:
+    def __init__(self, *, speaker: str | None = None, model: str = 'eleven-v4-turbo') -> None:
+        import httpx
+
+        key = os.environ.get("ELEVENLABS_API_KEY", "").strip()
+        if not key:
             raise ValueError("Set ELEVENLABS_API_KEY to use ElevenLabs")
-        self.speaker = speaker or os.environ.get("ELEVENLABS_VOICE_ID") or "JBFqnCBsd6RMkjVDRZzb"
+        self.speaker = speaker or os.environ.get("ELEVENLABS_VOICE_ID") or DEMO_VOICE
+        self.model_id = ELEVEN_MODELS[model]
+        self._client = httpx.Client(
+            base_url="https://api.elevenlabs.io", timeout=httpx.Timeout(8, connect=2.8),
+            headers={"xi-api-key": key, "Accept": "audio/pcm", "User-Agent": "cielink-voice-client/0.1"},
+            limits=httpx.Limits(max_connections=4, max_keepalive_connections=2, keepalive_expiry=60),
+        )
         self._unavailable: str | None = None
 
+    def close(self) -> None:
+        self._client.close()
+
     def stream(self, text: str, cancel: Event):
+        import httpx
+
+        try:
+            yield from self._stream_once(text, cancel)
+        except (_ElevenBusy, httpx.ConnectTimeout, httpx.ConnectError) as error:
+            # A connection/handshake failure precedes the response. Retrying a
+            # partially played response would repeat audio and falsify delivery.
+            delay = .45 if isinstance(error, _ElevenBusy) else .08
+            if not cancel.wait(delay):
+                yield from self._stream_once(text, cancel)
+
+    def _stream_once(self, text: str, cancel: Event):
         import numpy as np
 
         if self._unavailable:
             raise RuntimeError(self._unavailable)
 
-        voice = quote(self.speaker, safe="")
-        endpoint = f"https://api.elevenlabs.io/v1/text-to-speech/{voice}/stream?output_format=pcm_24000"
-        request = Request(
-            endpoint,
-            data=json.dumps({"text": text, "model_id": "eleven_v4_turbo", "language_code": "ru"}).encode(),
-            headers={
-                "xi-api-key": self._key,
-                "Content-Type": "application/json",
-                "Accept": "audio/pcm",
-                "User-Agent": "cielink-voice-client/0.1",
-            },
-        )
+        if cancel.is_set():
+            return
+        endpoint = f"/v1/text-to-speech/{quote(self.speaker, safe='')}/stream"
         # Keep regular chunks aligned with the 20 ms playback frames.
         block_bytes = self.sample_rate * 80 // 1000 * 2
         pending = bytearray()
-        with urlopen(request, timeout=2) as response:
-            content_type = response.headers.get_content_type()
-            if content_type != "audio/pcm":
-                preview = response.read(2048).decode("utf-8", "replace")
+        payload = {"text": text, "model_id": self.model_id, "language_code": "ru"}
+        if self.speaker == DEMO_VOICE:
+            payload["voice_settings"] = {"stability": 0.38, "similarity_boost": 0.75}
+        with self._client.stream(
+            "POST", endpoint, params={"output_format": "pcm_24000"},
+            json=payload,
+        ) as response:
+            content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+            if content_type not in ("audio/pcm", "audio/x-pcm", "application/octet-stream"):
+                preview = next(response.iter_bytes(), b"")[:2048].decode("utf-8", "replace")
                 if "Access restricted" in preview or "restrict access" in preview:
                     self._unavailable = (
                         "ElevenLabs access is restricted in this region. "
                         "Use a supported network region or a local TTS engine."
                     )
                     raise RuntimeError(self._unavailable)
+                try:
+                    detail = json.loads(preview).get('detail')
+                    code = detail.get('status') if isinstance(detail, dict) else None
+                except (ValueError, AttributeError):
+                    code = None
+                if code == 'too_many_concurrent_requests' and response.status_code == 429:
+                    raise _ElevenBusy('ElevenLabs: too_many_concurrent_requests')
+                if isinstance(code, str) and code.isidentifier() and len(code) < 64:
+                    raise RuntimeError(f'ElevenLabs HTTP {response.status_code}: {code}')
+                response.raise_for_status()
                 raise RuntimeError(
                     f"ElevenLabs returned {content_type or 'unknown content'} instead of PCM"
                 )
-            while not cancel.is_set():
-                chunk = response.read1(8192)
-                if not chunk:
-                    break
+            response.raise_for_status()
+            for chunk in response.iter_bytes():
+                if cancel.is_set():
+                    return
                 pending.extend(chunk)
                 while len(pending) >= block_bytes and not cancel.is_set():
                     yield np.frombuffer(bytes(pending[:block_bytes]), dtype="<i2").astype("float32") / 32768
                     del pending[:block_bytes]
-            if len(pending) >= 2 and not cancel.is_set():
-                yield np.frombuffer(bytes(pending[:len(pending) // 2 * 2]), dtype="<i2").astype("float32") / 32768
+            if pending and not cancel.is_set():
+                if len(pending) % 2:
+                    raise RuntimeError("ElevenLabs returned an incomplete PCM sample")
+                yield np.frombuffer(bytes(pending), dtype="<i2").astype("float32") / 32768
 
     def synthesize(self, text: str):
         import numpy as np

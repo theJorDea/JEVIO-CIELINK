@@ -35,6 +35,21 @@ _PHONE_CORRECTION = re.compile(r'^(?:(?:ой|нет|точнее|поправк�
 _PHONE_PREFIX = re.compile(r'^\+?[78][ -]+\(?([0-9]{3})\)?[ -]+([0-9]{3})(?=$|[ -])')
 _GREETING_PREFIX = re.compile(r'^(?:(?:алло|здравствуйте|привет|добрый день|добрый вечер|доброе утро) )+')
 _DIGITS = dict(zip('ноль один два три четыре пять шесть семь восемь девять'.split(), '0123456789'))
+_TEENS = dict(zip(('десять одиннадцать двенадцать тринадцать четырнадцать пятнадцать шестнадцать '
+                  'семнадцать восемнадцать девятнадцать').split(), range(10, 20)))
+_TENS = dict(zip('двадцать тридцать сорок пятьдесят шестьдесят семьдесят восемьдесят девяносто'.split(), range(20, 100, 10)))
+_HUNDREDS = dict(zip('сто двести триста четыреста пятьсот шестьсот семьсот восемьсот девятьсот'.split(), range(100, 1000, 100)))
+_UNITS_WORD = '|'.join(word for word in _DIGITS if word != 'ноль')
+_BELOW_HUNDRED = rf"(?:{'|'.join(_TEENS)}|(?:{'|'.join(_TENS)})(?: (?:{_UNITS_WORD}))?|{_UNITS_WORD})"
+_PHONE_WORDS = re.compile(rf"\b(?:(?:{'|'.join(_HUNDREDS)})(?: {_BELOW_HUNDRED})?|{_BELOW_HUNDRED}|ноль)\b")
+_PHONE_NUMBERS = {**_TEENS, **_TENS, **_HUNDREDS, **{word: int(value) for word, value in _DIGITS.items()}}
+
+
+def asking_application_progress(phrase: str) -> bool:
+    return bool(re.search(
+        r'\b(?:что (?:вы )?(?:уже )?(?:записали|собрали)|какие данные (?:есть|нужны|вы собрали)|'
+        r'чего не хватает|(?:все|все ли) данные|все (?:готово|нормально) (?:для|с) заявк\w*)\b', phrase
+    ))
 
 
 def phrase_for(text: str) -> str:
@@ -60,7 +75,9 @@ class PhoneInput:
 def read_phone_input(text: str) -> PhoneInput | None:
     text = ' '.join(text.casefold().replace('ё', 'е').split())
     text, correction = _PHONE_CORRECTION.subn('', text.strip(' .,!?'))
-    text = re.sub(r'\b(?:' + '|'.join(_DIGITS) + r')\b', lambda m: _DIGITS[m[0]], text)
+    text = re.sub(r'^(?:запишите|да вот|вот)[ ,:]+', '', text)
+    text = _PHONE_WORDS.sub(lambda match: str(sum(_PHONE_NUMBERS[word] for word in match[0].split())), text)
+    text = re.sub(r',\s*(?=\d)', ' ', text)
     match = _PHONE.fullmatch(text)
     if not match:
         return None
@@ -68,7 +85,8 @@ def read_phone_input(text: str) -> PhoneInput | None:
     digits = ''.join(re.findall(r'[0-9]', spoken))
     if not digits:
         return None
-    explicit_prefix = spoken.startswith('+') or text.startswith('плюс ') or bool(re.match(r'^[78][ -]', spoken))
+    explicit_prefix = (spoken.startswith('+') or text.startswith('плюс ')
+                       or (len(digits) >= 7 and bool(re.match(r'^[78][ -]', spoken))))
     lead = _PHONE_PREFIX.match(spoken)
     known_prefix = '7' + lead[1] + lead[2] if lead and 7 <= len(digits) < 11 else None
     return PhoneInput(digits, explicit_prefix, bool(correction), known_prefix)
@@ -159,6 +177,11 @@ class TrialFunnel:
             question = self.question(offer) if offer else ''
             return ('Да, я вас слышу. ' + question).strip(), 'funnel:ping'
         if not offer:
+            if asking_application_progress(phrase):
+                if not facts.get('address'):
+                    self.stage = 'address'
+                    return 'Пока не подтверждён адрес. Назовите улицу и номер дома для проверки.', 'funnel:address'
+                return 'Адрес записан. Для заявки ещё нужно подтвердить возможность подключения и тариф.', 'funnel:progress'
             if wants_connection and not facts:
                 self.stage = 'address'
                 return 'Подскажу. По какому адресу хотите подключить интернет?', 'funnel:address'
@@ -176,7 +199,16 @@ class TrialFunnel:
                 return self._router_list(), 'funnel:router_pick'
             return None
         if self.stage == 'completed':
-            return 'Учебная заявка уже подтверждена.', 'funnel:completed'
+            return '', 'funnel:completed'
+        if asking_application_progress(phrase):
+            progress = 'Адрес и тариф проверены. '
+            if self.stage == 'application':
+                progress += 'Номер для связи подтверждён. '
+            elif self.phone:
+                progress += 'Номер для связи записан, осталось сверить его. '
+            else:
+                progress += 'Номер для связи ещё не подтверждён. '
+            return progress + self.question(offer), 'funnel:progress'
         if self.stage in {'phone', 'phone_confirm', 'application'}:
             if contact:
                 if number := contact.number:
@@ -222,8 +254,9 @@ class TrialFunnel:
             if self.stage == 'phone_confirm':
                 return self._advance('application', offer), 'funnel:application'
             if self.stage == 'application':
-                self.stage = 'completed'
-                return 'Учебная заявка подтверждена. Спасибо за звонок!', 'funnel:completed'
+                if not self.phone:
+                    return self._advance('phone', offer), 'funnel:phone'
+                return '', 'funnel:commit'
             if self.stage == 'equipment':
                 return self._router_list(), 'funnel:router_pick'
             if self.stage in {'router_pick', 'phone'}:

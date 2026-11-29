@@ -28,7 +28,7 @@ class Speech:
 
 
 @pytest.mark.parametrize('texts,replies,error,route,outcome,count', [
-    ([ADDRESS, 'да подключайте'], [PLAY, REC, UP, PLAY, REC, UP, PLAY], None, 'DONE', 'order', 1),
+    ([ADDRESS, 'да подключайте', '8 900 000 12 34', 'да'], [PLAY, REC, UP] * 4 + [PLAY], None, 'DONE', 'order', 1),
     (['хочу оператора', 'да передайте специалисту'], [PLAY, REC, UP, PLAY, REC, UP, PLAY], None, 'OPERATOR', 'handoff', 1),
     ([ADDRESS, 'да', 'нет'], [PLAY, REC, UP, PLAY, REC, UP, PLAY, REC, UP, PLAY], None, 'DONE', 'no_action', 0),
     ([ADDRESS, 'нет'], [PLAY, REC, UP, PLAY, REC, UP, PLAY], None, 'DONE', 'no_action', 0),
@@ -62,8 +62,9 @@ def test_agi_call(tmp_path, texts, replies, error, route, outcome, count):
     with sqlite3.connect(tmp_path / 'crm.db') as conn:
         assert conn.execute('SELECT count(*) FROM crm_operations').fetchone() == (count,)
     if count:
-        assert detail['receipt']['confirmed_terms']['prompt'] == completed[-2]
-        assert completed[-1] == f"Сохранено. Номер {detail['receipt']['spoken_reference']}."
+        assert detail['receipt']['confirmed_terms']['prompt'] == completed[1]
+        label = 'заявки' if outcome == 'order' else 'обращения'
+        assert f"Номер {label} {detail['receipt']['spoken_reference']}." in completed[-1]
 
 
 @pytest.mark.parametrize('enhanced,expected', [('1.0', [(3, False)]), ('0.0', [])])
@@ -135,7 +136,7 @@ def test_interrupted_offer_requires_fresh_confirmation(tmp_path, monkeypatch):
     turns = []
     prompts = {}
     recorded = []
-    answers = iter([ADDRESS, 'да подключайте', 'да подключайте'])
+    answers = iter([ADDRESS, 'да подключайте', 'да подключайте', '8 900 000 12 34', 'да'])
 
     class Caller:
         def synthesize(self, text, base):
@@ -166,7 +167,8 @@ def test_interrupted_offer_requires_fresh_confirmation(tmp_path, monkeypatch):
     monkeypatch.setattr(agi, 'command', command)
     monkeypatch.setattr(agi, 'up', lambda: None)
     assert asyncio.run(a.run_call(agi, Caller(), store, review, tmp_path)) == 'DONE'
-    greeting, address, interrupted, instruction, affirmative, replay, confirmation, receipt = turns
+    greeting, address, interrupted, instruction, affirmative, replay, confirmation = turns[:7]
+    receipt = turns[-1]
     assert address == ('answer', ADDRESS)
     assert instruction == ('play', 'Я вас слышу. После сигнала повторите фразу с самого начала.')
     assert affirmative == confirmation == ('answer', 'да подключайте')
@@ -179,7 +181,7 @@ def test_interrupted_offer_requires_fresh_confirmation(tmp_path, monkeypatch):
     assert sum(e['type'] == 'playback_interrupted' for e in detail['events']) == 1
     assert detail['receipt']['confirmed_terms']['prompt'] == replay[1]
     assert receipt[0] == 'play'
-    assert receipt[1] == f"Сохранено. Номер {detail['receipt']['spoken_reference']}."
+    assert f"Номер заявки {detail['receipt']['spoken_reference']}." in receipt[1]
     with sqlite3.connect(tmp_path / 'crm.db') as db:
         assert db.execute('SELECT count(*) FROM crm_operations').fetchone() == (1,)
 

@@ -16,7 +16,7 @@ _CRM = re.compile(r'\b(?:заявк\w*|оператор\w*|специалист\
 _TOPICS = (
     (r'(?:wi[ -]?fi|вай[ -]?фай|беспроводн\w+ сет\w*)', 'Wi-Fi связывает устройства с роутером без кабеля, по радиосигналу.'),
     (r'(?:роутер\w*|маршрутизатор\w*)', 'Роутер соединяет домашние устройства в сеть и передаёт данные между ними и интернетом.'),
-    (r'(?:пинг\w*|задержк\w*)', 'Пинг показывает, сколько времени сигнал идёт до узла сети и обратно.'),
+    (r'(?:пинг\w*|ping|задержк\w*)', 'Пинг показывает, сколько времени сигнал идёт до узла сети и обратно.'),
     (r'(?:мегабит\w*(?: в секунду)?|мбит/с|скорост\w* интернета)', 'Скорость соединения показывает, сколько данных можно передать за секунду.'),
     (r'(?:оптоволок\w*|оптическ\w+ (?:кабел\w*|волокн\w*)|ethernet|проводн\w+ интернет\w*)', 'Кабель передаёт данные между устройствами. В оптоволокне для передачи используют свет.'),
     (r'(?:двухдиапазонн\w+ роутер\w*|(?:диапазон\w* )?(?:2[.,]4|5)(?: ггц)?)', 'У Wi-Fi в диапазоне 2,4 ГГц обычно больше дальность. На 5 ГГц скорость вблизи роутера часто выше.'),
@@ -94,11 +94,13 @@ def payment_answer(text):
     return ' '.join([*facts, 'У меня нет доступа к платежам и балансу лицевого счёта. Проверьте их в личном кабинете.'])
 
 
-async def explanation(text, *, remote=True):
+async def explanation(text, *, remote=True, on_comparison=None):
     question = ' '.join(text.casefold().replace('ё', 'е').strip(' .!?').split())
     match = _QUESTION.fullmatch(question)
     if not match:
         return None
+    if remote and match['left'] and on_comparison and gemini.explanation_key():
+        await on_comparison()
     answer = await gemini.explain(question) if remote else None
     if _technical_answer(answer):
         return answer, 'gemini:education'
